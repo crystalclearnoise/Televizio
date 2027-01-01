@@ -25,8 +25,10 @@ import com.example.data.sync.DeviceAuthSession
 import com.example.data.sync.DevicePollResult
 import com.example.data.sync.DriveAuthManager
 import com.example.data.sync.DriveSyncRepository
+import androidx.media3.exoplayer.ExoPlayer
 import com.example.player.AudioTrackOption
 import com.example.player.LiveTvPlayerController
+import com.example.player.MiniPlayerState
 import com.example.player.PlayerPlaybackState
 import com.example.player.SubtitleTrackOption
 import kotlinx.coroutines.CancellationException
@@ -120,6 +122,12 @@ class LumaTvViewModel(
     private val _isFullscreenPlayer = MutableStateFlow(false)
     val isFullscreenPlayer: StateFlow<Boolean> = _isFullscreenPlayer.asStateFlow()
 
+    private val _pinnedChannel = MutableStateFlow<ChannelEntity?>(null)
+    val pinnedChannel: StateFlow<ChannelEntity?> = _pinnedChannel.asStateFlow()
+
+    private val _isFullscreenOsdVisible = MutableStateFlow(false)
+    val isFullscreenOsdVisible: StateFlow<Boolean> = _isFullscreenOsdVisible.asStateFlow()
+
     private val _selectedProgramDetail = MutableStateFlow<ProgramSelection?>(null)
     val selectedProgramDetail: StateFlow<ProgramSelection?> = _selectedProgramDetail.asStateFlow()
 
@@ -159,6 +167,8 @@ class LumaTvViewModel(
     val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
 
     val playbackState: StateFlow<PlayerPlaybackState> = playerController.playbackState
+    val miniPlayerState: StateFlow<MiniPlayerState> = playerController.miniPlayerState
+    val miniExoPlayer: StateFlow<ExoPlayer?> = playerController.miniExoPlayer
     val epgSyncProgress: StateFlow<EpgSyncProgress> = tvRepository.epgSyncProgress
 
     val userPreferences: StateFlow<UserPreferences> = preferencesRepository.preferences.stateIn(
@@ -464,6 +474,15 @@ class LumaTvViewModel(
             }
         }
 
+        // Keep pinnedChannel cleared whenever the mini-player is stopped externally (e.g. app onStop pause)
+        viewModelScope.launch {
+            playerController.miniExoPlayer.collect { player ->
+                if (player == null && _pinnedChannel.value != null) {
+                    _pinnedChannel.value = null
+                }
+            }
+        }
+
         // Update wall clock every 60s so EPG progress bars and live needle stay accurate with low CPU overhead.
         viewModelScope.launch {
             while (true) {
@@ -569,6 +588,9 @@ class LumaTvViewModel(
     fun tuneChannel(channel: ChannelEntity, openFullscreen: Boolean = true) {
         previewInfoDebounceJob?.cancel()
         previewDebounceJob?.cancel()
+        if (openFullscreen && channel.id == _pinnedChannel.value?.id) {
+            closePinnedMini()
+        }
         _activeChannelId.value = channel.id
         if (openFullscreen) {
             _isFullscreenPlayer.value = true
@@ -582,6 +604,7 @@ class LumaTvViewModel(
     }
 
     fun closeFullscreenPlayer() {
+        _isFullscreenOsdVisible.value = false
         _isFullscreenPlayer.value = false
         if (_selectedTab.value == AppTab.LIVE) {
             _liveNavDepth.value = LiveNavDepth.CHANNELS
@@ -590,6 +613,52 @@ class LumaTvViewModel(
             _isLivePreviewActive.value = false
             playerController.stopPreview()
         }
+    }
+
+    fun setFullscreenOsdVisible(visible: Boolean) {
+        _isFullscreenOsdVisible.value = visible
+    }
+
+    fun pinCurrentChannelToMiniAndOpenMenu() {
+        val channel = activeChannel.value ?: return
+        if (channel.streamUrl.isBlank()) return
+        previewInfoDebounceJob?.cancel()
+        previewDebounceJob?.cancel()
+        playerController.playMiniChannel(channel)
+        _pinnedChannel.value = channel
+        _isFullscreenOsdVisible.value = false
+        _isFullscreenPlayer.value = false
+        _selectedTab.value = AppTab.LIVE
+        _liveNavDepth.value = LiveNavDepth.CHANNELS
+        _isLivePreviewActive.value = true
+    }
+
+    fun returnToPinnedChannel() {
+        val pinned = _pinnedChannel.value ?: return
+        closePinnedMini()
+        tuneChannel(pinned, openFullscreen = true)
+    }
+
+    fun swapFullscreenAndPinned() {
+        val current = activeChannel.value ?: return
+        val pinned = _pinnedChannel.value ?: return
+        if (current.id == pinned.id) {
+            closePinnedMini()
+            return
+        }
+        if (current.streamUrl.isBlank()) {
+            closePinnedMini()
+            tuneChannel(pinned, openFullscreen = true)
+            return
+        }
+        playerController.playMiniChannel(current)
+        _pinnedChannel.value = current
+        tuneChannel(pinned, openFullscreen = true)
+    }
+
+    fun closePinnedMini() {
+        _pinnedChannel.value = null
+        playerController.stopMiniPlayer()
     }
 
     fun zapNextChannel() {
@@ -662,6 +731,7 @@ class LumaTvViewModel(
 
     fun askAiSimilarToProgram(channel: ChannelEntity, program: EpgProgramEntity) {
         _selectedProgramDetail.value = null
+        _isFullscreenOsdVisible.value = false
         _isFullscreenPlayer.value = false
         _liveNavDepth.value = LiveNavDepth.RAIL
         _isLivePreviewActive.value = false
@@ -869,6 +939,7 @@ class LumaTvViewModel(
                 remaining -= 1
                 _sleepTimerMinutesRemaining.value = if (remaining > 0) remaining else null
             }
+            closePinnedMini()
             playerController.pause()
             _snackbarMessages.tryEmit("Sleep timer ended — playback paused")
         }

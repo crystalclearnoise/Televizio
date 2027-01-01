@@ -7,6 +7,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarViewDay
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CalendarViewDay
 import androidx.compose.material.icons.outlined.LiveTv
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -71,6 +74,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -78,6 +83,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.local.ChannelEntity
 import com.example.data.local.EpgProgramEntity
+import com.example.ui.components.MiniVideoSurface
 import com.example.ui.components.TvMenuRow
 import com.example.ui.screens.AiCuratorScreen
 import com.example.ui.screens.ChannelsScreen
@@ -152,24 +158,26 @@ fun LumaTvApp(viewModel: LumaTvViewModel) {
         }
     }
 
-    if (isFullscreen) {
-        FullscreenPlayerHost(
-            viewModel = viewModel,
-            onClose = {
-                viewModel.closeFullscreenPlayer()
-                if (selectedTab != AppTab.LIVE) {
-                    contentFocusTrigger++
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(PureBlack)
+    ) {
+        if (isFullscreen) {
+            FullscreenPlayerHost(
+                viewModel = viewModel,
+                onClose = {
+                    viewModel.closeFullscreenPlayer()
+                    if (selectedTab != AppTab.LIVE) {
+                        contentFocusTrigger++
+                    }
                 }
-            }
-        )
-        return
-    }
-
-    Scaffold(
-        containerColor = PureBlack,
-        contentWindowInsets = WindowInsets.safeDrawing,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
-    ) { innerPadding ->
+            )
+        } else {
+            Scaffold(
+                containerColor = PureBlack,
+                contentWindowInsets = WindowInsets.safeDrawing
+            ) { innerPadding ->
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
@@ -444,6 +452,110 @@ fun LumaTvApp(viewModel: LumaTvViewModel) {
                     )
                 }
             }
+            }
+            }
+        }
+
+        // Isolated corner mini-player overlay rendered above screen content and below snackbars/dialogs.
+        PinnedMiniPlayerHost(
+            viewModel = viewModel,
+            modifier = Modifier.align(Alignment.BottomEnd)
+        )
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+        )
+    }
+}
+
+@Composable
+private fun PinnedMiniPlayerHost(
+    viewModel: LumaTvViewModel,
+    modifier: Modifier = Modifier
+) {
+    val pinnedChannel by viewModel.pinnedChannel.collectAsStateWithLifecycle()
+    val miniExoPlayer by viewModel.miniExoPlayer.collectAsStateWithLifecycle()
+    val miniPlayerState by viewModel.miniPlayerState.collectAsStateWithLifecycle()
+    val isFullscreen by viewModel.isFullscreenPlayer.collectAsStateWithLifecycle()
+    val isOsdVisible by viewModel.isFullscreenOsdVisible.collectAsStateWithLifecycle()
+
+    val channel = pinnedChannel ?: return
+    val player = miniExoPlayer ?: return
+
+    val width = if (isFullscreen) 240.dp else 208.dp
+    val height = if (isFullscreen) 135.dp else 117.dp
+    val endPadding = if (isFullscreen) 16.dp else 12.dp
+    val bottomPadding = when {
+        isFullscreen && isOsdVisible -> 184.dp
+        isFullscreen -> 16.dp
+        else -> 12.dp
+    }
+
+    Box(
+        modifier = modifier
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(end = endPadding, bottom = bottomPadding)
+            .size(width = width, height = height)
+            .background(PureBlack, RectangleShape)
+            .border(1.dp, PureWhite.copy(alpha = 0.70f), RectangleShape)
+            .focusProperties { canFocus = false }
+            .testTag("pinned_mini_player_overlay")
+    ) {
+        MiniVideoSurface(
+            exoPlayer = player,
+            modifier = Modifier.fillMaxSize()
+        )
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .fillMaxWidth()
+                .background(PureBlack.copy(alpha = 0.68f))
+                .padding(horizontal = 6.dp, vertical = 3.dp)
+        ) {
+            Text(
+                text = "PINNED • MUTED • ${channel.name}",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    lineHeight = 12.sp
+                ),
+                color = PureWhite,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (miniPlayerState.isBuffering && miniPlayerState.errorMessage == null) {
+            CircularProgressIndicator(
+                color = PureWhite,
+                strokeWidth = 2.dp,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(18.dp)
+            )
+        }
+
+        if (miniPlayerState.errorMessage != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(PureBlack.copy(alpha = 0.80f))
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Stream unavailable",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = PureWhite,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -466,6 +578,7 @@ private fun FullscreenPlayerHost(
     val sleepTimerMinutes by viewModel.sleepTimerMinutesRemaining.collectAsStateWithLifecycle()
     val nowMs by viewModel.nowMs.collectAsStateWithLifecycle()
     val preferences by viewModel.userPreferences.collectAsStateWithLifecycle()
+    val pinnedChannel by viewModel.pinnedChannel.collectAsStateWithLifecycle()
 
     FullscreenPlayerScreen(
         channel = currentCh,
@@ -477,6 +590,7 @@ private fun FullscreenPlayerHost(
         sleepTimerMinutes = sleepTimerMinutes,
         nowMs = nowMs,
         use24HourClock = preferences.use24HourClock,
+        pinnedChannel = pinnedChannel,
         onClose = onClose,
         onSelectChannel = { viewModel.tuneChannel(it, openFullscreen = true) },
         onNextChannel = viewModel::zapNextChannel,
@@ -487,7 +601,12 @@ private fun FullscreenPlayerHost(
         onSelectSubtitleTrack = viewModel::selectSubtitleTrack,
         onToggleFavorite = viewModel::toggleFavorite,
         onSetSleepTimer = viewModel::setSleepTimer,
-        onRetry = viewModel.playerController::retry
+        onRetry = viewModel.playerController::retry,
+        onPinCurrentChannelToMini = viewModel::pinCurrentChannelToMiniAndOpenMenu,
+        onReturnToPinnedChannel = viewModel::returnToPinnedChannel,
+        onSwapPinnedChannel = viewModel::swapFullscreenAndPinned,
+        onClosePinnedMini = viewModel::closePinnedMini,
+        onOsdVisibilityChanged = viewModel::setFullscreenOsdVisible
     )
 }
 
@@ -512,6 +631,7 @@ private fun LiveTabHost(
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val categoryCounts by viewModel.categoryCounts.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
+    val pinnedChannel by viewModel.pinnedChannel.collectAsStateWithLifecycle()
 
     val isLivePreviewActive: Boolean
     val filteredChannels: List<ChannelEntity>
@@ -553,6 +673,7 @@ private fun LiveTabHost(
         selectedCategory = selectedCategory,
         searchQuery = searchQuery,
         activeChannelId = activeChannelId,
+        pinnedChannel = pinnedChannel,
         currentProgramByTvgId = currentProgramByTvgId,
         nowMsProvider = nowMsProvider,
         onSelectCategory = viewModel::selectCategory,
@@ -564,6 +685,8 @@ private fun LiveTabHost(
         onChannelFocused = { ch -> viewModel.previewChannelInBackground(ch) },
         onChannelClick = { ch -> viewModel.tuneChannel(ch, openFullscreen = true) },
         onToggleFavorite = viewModel::toggleFavorite,
+        onReturnToPinnedChannel = viewModel::returnToPinnedChannel,
+        onClosePinnedMini = viewModel::closePinnedMini,
         widePreviewPane = { paneModifier ->
             LivePreviewPanelHost(
                 viewModel = viewModel,

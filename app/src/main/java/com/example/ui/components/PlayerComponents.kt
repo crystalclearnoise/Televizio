@@ -149,6 +149,54 @@ fun LiveVideoSurface(
     }
 }
 
+/**
+ * Lightweight TextureView-backed Media3 video surface for the pinned corner mini-player.
+ * Strictly non-focusable so Compose D-pad focus never enters the corner preview.
+ */
+@OptIn(UnstableApi::class)
+@Composable
+fun MiniVideoSurface(
+    exoPlayer: ExoPlayer,
+    modifier: Modifier = Modifier
+) {
+    AndroidView(
+        factory = { ctx ->
+            val playerView = LayoutInflater.from(ctx)
+                .inflate(R.layout.view_mini_texture_player, null, false) as PlayerView
+            playerView.apply {
+                useController = false
+                isFocusable = false
+                isFocusableInTouchMode = false
+                setKeepContentOnPlayerReset(false)
+                setShutterBackgroundColor(android.graphics.Color.BLACK)
+                subtitleView?.visibility = View.GONE
+                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                player = exoPlayer
+            }
+        },
+        update = { view ->
+            if (view.player !== exoPlayer) {
+                view.player = exoPlayer
+            }
+            if (view.resizeMode != AspectRatioFrameLayout.RESIZE_MODE_FIT) {
+                view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            }
+            if (view.subtitleView?.visibility != View.GONE) {
+                view.subtitleView?.visibility = View.GONE
+            }
+            if (view.isFocusable) {
+                view.isFocusable = false
+                view.isFocusableInTouchMode = false
+            }
+        },
+        onRelease = { view ->
+            view.player = null
+        },
+        modifier = modifier.background(PureBlack)
+    )
+}
+
+
 @Composable
 fun LivePulseBadge(
     label: String = "LIVE",

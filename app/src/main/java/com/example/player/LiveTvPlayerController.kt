@@ -2,6 +2,7 @@ package com.example.player
 
 import android.content.Context
 import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
@@ -72,15 +73,58 @@ data class PlayerPlaybackState(
         }
 }
 
+data class MiniPlayerState(
+    val isBuffering: Boolean = false,
+    val isPlaying: Boolean = false,
+    val errorMessage: String? = null
+)
+
 @OptIn(UnstableApi::class)
 class LiveTvPlayerController(
     context: Context,
     okHttpClient: OkHttpClient
 ) {
+    private val appContext: Context = context.applicationContext
+    private val mediaSourceFactory: DefaultMediaSourceFactory
+
     private val _playbackState = MutableStateFlow(PlayerPlaybackState())
     val playbackState: StateFlow<PlayerPlaybackState> = _playbackState.asStateFlow()
 
+    private val _miniPlayerState = MutableStateFlow(MiniPlayerState())
+    val miniPlayerState: StateFlow<MiniPlayerState> = _miniPlayerState.asStateFlow()
+
+    private val _miniExoPlayer = MutableStateFlow<ExoPlayer?>(null)
+    val miniExoPlayer: StateFlow<ExoPlayer?> = _miniExoPlayer.asStateFlow()
+
+    private var miniStreamUrl: String = ""
+
     val exoPlayer: ExoPlayer
+
+    private val miniListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            _miniPlayerState.update { current ->
+                current.copy(
+                    isBuffering = playbackState == Player.STATE_BUFFERING,
+                    isPlaying = _miniExoPlayer.value?.isPlaying == true,
+                    errorMessage = if (playbackState == Player.STATE_READY) null else current.errorMessage
+                )
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            _miniPlayerState.update { it.copy(isPlaying = isPlaying) }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            _miniPlayerState.update {
+                it.copy(
+                    isBuffering = false,
+                    isPlaying = false,
+                    errorMessage = "Stream unavailable"
+                )
+            }
+        }
+    }
 
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -224,8 +268,8 @@ class LiveTvPlayerController(
             .setUserAgent(
                 "Mozilla/5.0 (Linux; Android 13; Google TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
             )
-        val dataSourceFactory = DefaultDataSource.Factory(context.applicationContext, httpFactory)
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+        val dataSourceFactory = DefaultDataSource.Factory(appContext, httpFactory)
+        mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(4_000, 12_000, 1_000, 2_000)
@@ -233,7 +277,7 @@ class LiveTvPlayerController(
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
-        exoPlayer = ExoPlayer.Builder(context.applicationContext)
+        exoPlayer = ExoPlayer.Builder(appContext)
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
             .build()
@@ -372,8 +416,83 @@ class LiveTvPlayerController(
         }
     }
 
+    fun playMiniChannel(channel: ChannelEntity) {
+        val url = channel.streamUrl.trim()
+        if (url.isBlank()) return
+
+        val existing = _miniExoPlayer.value
+        if (existing != null &&
+            url == miniStreamUrl &&
+            existing.isPlaying &&
+            _miniPlayerState.value.errorMessage == null
+        ) {
+            existing.volume = 0f
+            return
+        }
+
+        val player = if (existing != null) {
+            existing.stop()
+            existing.clearMediaItems()
+            existing
+        } else {
+            val miniLoadControl = DefaultLoadControl.Builder()
+                .setBufferDurationsMs(2_500, 6_000, 1_000, 1_500)
+                .setTargetBufferBytes(6 * 1024 * 1024)
+                .setPrioritizeTimeOverSizeThresholds(false)
+                .build()
+
+            ExoPlayer.Builder(appContext)
+                .setMediaSourceFactory(mediaSourceFactory)
+                .setLoadControl(miniLoadControl)
+                .setAudioAttributes(AudioAttributes.DEFAULT, /* handleAudioFocus = */ false)
+                .build()
+                .apply {
+                    videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+                    volume = 0f
+                    trackSelectionParameters = trackSelectionParameters
+                        .buildUpon()
+                        .setMaxVideoSize(640, 360)
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                        .build()
+                    addListener(miniListener)
+                }
+        }
+
+        player.volume = 0f
+        miniStreamUrl = url
+        _miniExoPlayer.value = player
+        _miniPlayerState.value = MiniPlayerState(
+            isBuffering = true,
+            isPlaying = false,
+            errorMessage = null
+        )
+
+        val builder = MediaItem.Builder().setUri(url)
+        when {
+            url.contains(".m3u8", ignoreCase = true) -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            url.contains(".mpd", ignoreCase = true) -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
+        }
+        player.setMediaItem(builder.build())
+        player.prepare()
+        player.playWhenReady = true
+    }
+
+    fun stopMiniPlayer() {
+        val player = _miniExoPlayer.value
+        _miniExoPlayer.value = null
+        miniStreamUrl = ""
+        _miniPlayerState.value = MiniPlayerState()
+        if (player != null) {
+            player.removeListener(miniListener)
+            player.stop()
+            player.clearMediaItems()
+            player.release()
+        }
+    }
+
     fun pause() {
         exoPlayer.pause()
+        stopMiniPlayer()
     }
 
     fun toggleMute() {
@@ -383,6 +502,7 @@ class LiveTvPlayerController(
     }
 
     fun release() {
+        stopMiniPlayer()
         exoPlayer.removeListener(listener)
         exoPlayer.release()
     }

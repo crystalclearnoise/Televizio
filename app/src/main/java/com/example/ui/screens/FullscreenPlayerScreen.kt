@@ -57,7 +57,9 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.outlined.ClosedCaption
+import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -151,6 +153,7 @@ fun FullscreenPlayerScreen(
     sleepTimerMinutes: Int?,
     nowMs: Long,
     use24HourClock: Boolean,
+    pinnedChannel: ChannelEntity? = null,
     onClose: () -> Unit,
     onSelectChannel: (ChannelEntity) -> Unit,
     onNextChannel: () -> Unit,
@@ -161,7 +164,12 @@ fun FullscreenPlayerScreen(
     onSelectSubtitleTrack: (SubtitleTrackOption?) -> Unit,
     onToggleFavorite: (ChannelEntity) -> Unit,
     onSetSleepTimer: (Int?) -> Unit,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onPinCurrentChannelToMini: () -> Unit = {},
+    onReturnToPinnedChannel: () -> Unit = {},
+    onSwapPinnedChannel: () -> Unit = {},
+    onClosePinnedMini: () -> Unit = {},
+    onOsdVisibilityChanged: (Boolean) -> Unit = {}
 ) {
     var controlsVisible by remember { mutableStateOf(true) }
     var showInfoPanel by remember { mutableStateOf(false) }
@@ -169,6 +177,7 @@ fun FullscreenPlayerScreen(
     var showSoundDialog by remember { mutableStateOf(false) }
     var showSubtitlesDialog by remember { mutableStateOf(false) }
     var showSleepDialog by remember { mutableStateOf(false) }
+    var showMiniDialog by remember { mutableStateOf(false) }
     var aspectMode by remember { mutableStateOf(FullscreenAspectMode.FIT) }
     var interactionTick by remember { mutableIntStateOf(0) }
 
@@ -185,6 +194,21 @@ fun FullscreenPlayerScreen(
         }
     }
 
+    // Report OSD visibility so the bottom-right Pinned Mini-Player clears the bottom bar
+    val isOsdCurrentlyVisible = controlsVisible && !showChannelDrawer
+    LaunchedEffect(isOsdCurrentlyVisible) {
+        onOsdVisibilityChanged(isOsdCurrentlyVisible)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onOsdVisibilityChanged(false) }
+    }
+
+    LaunchedEffect(pinnedChannel) {
+        if (pinnedChannel == null && showMiniDialog) {
+            showMiniDialog = false
+        }
+    }
+
     // Explicit FocusRequesters for guaranteed Google TV D-pad traversal
     val hiddenSurfaceFocus = remember { FocusRequester() }
     val backFocus = remember { FocusRequester() }
@@ -192,6 +216,7 @@ fun FullscreenPlayerScreen(
     val playPauseFocus = remember { FocusRequester() }
     val nextFocus = remember { FocusRequester() }
     val channelsFocus = remember { FocusRequester() }
+    val miniFocus = remember { FocusRequester() }
     val infoFocus = remember { FocusRequester() }
     val soundFocus = remember { FocusRequester() }
     val muteFocus = remember { FocusRequester() }
@@ -217,7 +242,7 @@ fun FullscreenPlayerScreen(
         playbackState.subtitleTracks.firstOrNull { it.isSelected }
     }
 
-    val hasOpenModal = showSoundDialog || showSubtitlesDialog || showSleepDialog
+    val hasOpenModal = showSoundDialog || showSubtitlesDialog || showSleepDialog || showMiniDialog
 
     // Request focus automatically whenever overlay/drawer state transitions
     LaunchedEffect(controlsVisible, showChannelDrawer, hasOpenModal) {
@@ -247,6 +272,7 @@ fun FullscreenPlayerScreen(
         showSoundDialog,
         showSubtitlesDialog,
         showSleepDialog,
+        showMiniDialog,
         playbackState.errorMessage
     ) {
         if (controlsVisible &&
@@ -255,6 +281,7 @@ fun FullscreenPlayerScreen(
             !showSoundDialog &&
             !showSubtitlesDialog &&
             !showSleepDialog &&
+            !showMiniDialog &&
             playbackState.errorMessage == null
         ) {
             delay(5_000L)
@@ -264,6 +291,7 @@ fun FullscreenPlayerScreen(
 
     val stepOutOneLayer: () -> Unit = {
         when {
+            showMiniDialog -> showMiniDialog = false
             showSoundDialog -> showSoundDialog = false
             showSubtitlesDialog -> showSubtitlesDialog = false
             showSleepDialog -> showSleepDialog = false
@@ -692,12 +720,35 @@ fun FullscreenPlayerScreen(
                                         .focusRequester(channelsFocus)
                                         .focusProperties {
                                             up = prevFocus
-                                            right = infoFocus
+                                            right = miniFocus
                                         }
                                         .testTag("fullscreen_channels_drawer_button")
                                 )
 
-                                // 2. Info
+                                // 2. Mini Player ("Ad Watch" Corner Preview)
+                                OsdActionSegment(
+                                    label = if (pinnedChannel == null) "Mini" else "Mini • ON",
+                                    icon = Icons.Outlined.PictureInPictureAlt,
+                                    isActive = pinnedChannel != null || showMiniDialog,
+                                    showRightDivider = true,
+                                    onClick = {
+                                        if (pinnedChannel == null) {
+                                            onPinCurrentChannelToMini()
+                                        } else {
+                                            showMiniDialog = true
+                                        }
+                                    },
+                                    modifier = segmentSizeMod
+                                        .focusRequester(miniFocus)
+                                        .focusProperties {
+                                            up = prevFocus
+                                            left = channelsFocus
+                                            right = infoFocus
+                                        }
+                                        .testTag("fullscreen_mini_button")
+                                )
+
+                                // 3. Info
                                 OsdActionSegment(
                                     label = "Info",
                                     icon = Icons.Filled.Info,
@@ -708,7 +759,7 @@ fun FullscreenPlayerScreen(
                                         .focusRequester(infoFocus)
                                         .focusProperties {
                                             up = prevFocus
-                                            left = channelsFocus
+                                            left = miniFocus
                                             right = soundFocus
                                         }
                                         .testTag("fullscreen_info_button")
@@ -1077,6 +1128,132 @@ fun FullscreenPlayerScreen(
                 TvFocusButton(
                     label = "Close",
                     onClick = { showSleepDialog = false }
+                )
+            }
+        )
+    }
+
+    // Pinned Mini-Player Actions Dialog
+    val activePinned = pinnedChannel
+    if (showMiniDialog && activePinned != null) {
+        val miniReturnFocus = remember { FocusRequester() }
+        val miniSwapFocus = remember { FocusRequester() }
+        val miniCloseFocus = remember { FocusRequester() }
+        val miniCancelFocus = remember { FocusRequester() }
+
+        LaunchedEffect(Unit) {
+            withFrameNanos { }
+            runCatching { miniReturnFocus.requestFocus() }
+        }
+
+        AlertDialog(
+            onDismissRequest = { showMiniDialog = false },
+            shape = RectangleShape,
+            containerColor = DeepObsidian,
+            title = { Text("Mini Player", color = PureWhite) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(PureBlack, RectangleShape)
+                        .border(1.dp, BorderSubtle, RectangleShape)
+                ) {
+                    TvMenuRow(
+                        onClick = {
+                            showMiniDialog = false
+                            onReturnToPinnedChannel()
+                        },
+                        isSelectedParent = true,
+                        modifier = Modifier
+                            .focusRequester(miniReturnFocus)
+                            .focusProperties { down = miniSwapFocus }
+                            .testTag("mini_dialog_return_button")
+                    ) { _, contentColor ->
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = null,
+                            tint = contentColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Return to ${activePinned.name}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = contentColor,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    TvMenuRow(
+                        onClick = {
+                            showMiniDialog = false
+                            onSwapPinnedChannel()
+                        },
+                        modifier = Modifier
+                            .focusRequester(miniSwapFocus)
+                            .focusProperties {
+                                up = miniReturnFocus
+                                down = miniCloseFocus
+                            }
+                            .testTag("mini_dialog_swap_button")
+                    ) { _, contentColor ->
+                        Icon(
+                            imageVector = Icons.Filled.SwapHoriz,
+                            contentDescription = null,
+                            tint = contentColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Swap Channels",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = contentColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    TvMenuRow(
+                        onClick = {
+                            showMiniDialog = false
+                            onClosePinnedMini()
+                        },
+                        showBottomDivider = false,
+                        modifier = Modifier
+                            .focusRequester(miniCloseFocus)
+                            .focusProperties {
+                                up = miniSwapFocus
+                                down = miniCancelFocus
+                            }
+                            .testTag("mini_dialog_close_button")
+                    ) { _, contentColor ->
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = null,
+                            tint = contentColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Close Mini",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = contentColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TvFocusButton(
+                    label = "Cancel",
+                    onClick = { showMiniDialog = false },
+                    modifier = Modifier
+                        .focusRequester(miniCancelFocus)
+                        .focusProperties { up = miniCloseFocus }
+                        .testTag("mini_dialog_cancel_button")
                 )
             }
         )

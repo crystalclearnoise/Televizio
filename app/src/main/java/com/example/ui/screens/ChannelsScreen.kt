@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -146,6 +147,7 @@ fun ChannelsScreen(
     selectedCategory: String,
     searchQuery: String,
     activeChannelId: Long?,
+    pinnedChannel: ChannelEntity? = null,
     currentProgramByTvgId: Map<String, EpgProgramEntity>,
     nowMsProvider: () -> Long,
     onSelectCategory: (String) -> Unit,
@@ -157,6 +159,8 @@ fun ChannelsScreen(
     onChannelFocused: (ChannelEntity) -> Unit,
     onChannelClick: (ChannelEntity) -> Unit,
     onToggleFavorite: (ChannelEntity) -> Unit,
+    onReturnToPinnedChannel: () -> Unit = {},
+    onClosePinnedMini: () -> Unit = {},
     widePreviewPane: @Composable (Modifier) -> Unit,
     compactPreviewPane: @Composable () -> Unit,
     modifier: Modifier = Modifier
@@ -173,6 +177,8 @@ fun ChannelsScreen(
     val categoryFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val channelFocusRequesters = remember { mutableMapOf<Long, FocusRequester>() }
     val searchRowFocusRequester = remember { FocusRequester() }
+    val pinnedReturnFocusRequester = remember { FocusRequester() }
+    val pinnedCloseFocusRequester = remember { FocusRequester() }
 
     val latestChannels = rememberUpdatedState(channels)
     val latestLiveNavDepth = rememberUpdatedState(liveNavDepth)
@@ -372,6 +378,7 @@ fun ChannelsScreen(
             searchQuery = searchQuery,
             isSearchEditing = isSearchEditing,
             activeChannelId = activeChannelId,
+            pinnedChannel = pinnedChannel,
             currentProgramByTvgId = currentProgramByTvgId,
             nowMsProvider = nowMsProvider,
             compactPreviewPane = compactPreviewPane,
@@ -384,6 +391,8 @@ fun ChannelsScreen(
             onSearchQueryChange = onSearchQueryChange,
             onChannelClick = handleChannelClick,
             onToggleFavorite = handleToggleFavorite,
+            onReturnToPinnedChannel = onReturnToPinnedChannel,
+            onClosePinnedMini = onClosePinnedMini,
             modifier = modifier
         )
         return
@@ -576,6 +585,117 @@ fun ChannelsScreen(
                         )
                     }
             ) {
+                if (pinnedChannel != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(SearchRowHeight)
+                            .background(DeepObsidian)
+                            .drawBehind {
+                                val dividerPx = 1.dp.toPx()
+                                drawRect(
+                                    color = RowDividerColor,
+                                    topLeft = Offset(0f, size.height - dividerPx),
+                                    size = Size(size.width, dividerPx)
+                                )
+                            },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TvMenuRow(
+                            onClick = {
+                                if (liveNavDepth == LiveNavDepth.CHANNELS) {
+                                    onReturnToPinnedChannel()
+                                } else {
+                                    onEnterChannels(selectedCategory)
+                                }
+                            },
+                            isSelectedParent = true,
+                            isDimmed = liveNavDepth != LiveNavDepth.CHANNELS,
+                            showBottomDivider = false,
+                            contentPadding = SearchRowPadding,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .focusRequester(pinnedReturnFocusRequester)
+                                .focusProperties { canFocus = !searchEditHasFocus }
+                                .onPreviewKeyEvent { event ->
+                                    if (event.type == KeyEventType.KeyDown) {
+                                        when (event.key) {
+                                            Key.DirectionLeft -> {
+                                                onStepBack()
+                                                true
+                                            }
+                                            Key.DirectionRight -> {
+                                                runCatching { pinnedCloseFocusRequester.requestFocus() }
+                                                true
+                                            }
+                                            Key.DirectionDown -> {
+                                                runCatching { searchRowFocusRequester.requestFocus() }
+                                                true
+                                            }
+                                            else -> false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                                .testTag("pinned_return_row")
+                        ) { isFocused, contentColor ->
+                            Icon(
+                                imageVector = Icons.Outlined.PictureInPictureAlt,
+                                contentDescription = "Return to pinned channel",
+                                tint = contentColor,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = "Return to ${pinnedChannel.name}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (isFocused) PureWhite else contentColor,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        InlineRowIconSegment(
+                            icon = Icons.Filled.Close,
+                            contentDescription = "Close mini preview",
+                            isActive = true,
+                            isDimmed = liveNavDepth != LiveNavDepth.CHANNELS,
+                            onClick = {
+                                onClosePinnedMini()
+                                runCatching { searchRowFocusRequester.requestFocus() }
+                            },
+                            modifier = Modifier
+                                .width(48.dp)
+                                .fillMaxHeight()
+                                .focusRequester(pinnedCloseFocusRequester)
+                                .focusProperties { canFocus = !searchEditHasFocus }
+                                .onPreviewKeyEvent { event ->
+                                    if (event.type == KeyEventType.KeyDown) {
+                                        when (event.key) {
+                                            Key.DirectionLeft -> {
+                                                runCatching { pinnedReturnFocusRequester.requestFocus() }
+                                                true
+                                            }
+                                            Key.DirectionDown -> {
+                                                runCatching { searchRowFocusRequester.requestFocus() }
+                                                true
+                                            }
+                                            else -> false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                                .testTag("pinned_close_row_button")
+                        )
+                    }
+                }
+
                 // Top Search Row (pinned at top; accessible anytime via Menu/Search or -> from ★)
                 // Keeping the search TvMenuRow mounted behind InlineSearchEditRow until EditText gains focus
                 // prevents Compose from dropping focus to Categories/Rail during handoff.
@@ -618,6 +738,14 @@ fun ChannelsScreen(
                                             Key.DirectionLeft -> {
                                                 onStepBack()
                                                 true
+                                            }
+                                            Key.DirectionUp -> {
+                                                if (pinnedChannel != null) {
+                                                    runCatching { pinnedReturnFocusRequester.requestFocus() }
+                                                    true
+                                                } else {
+                                                    false
+                                                }
                                             }
                                             Key.DirectionDown -> {
                                                 if (channels.isNotEmpty()) {
@@ -687,6 +815,14 @@ fun ChannelsScreen(
                                                 Key.DirectionLeft -> {
                                                     runCatching { searchRowFocusRequester.requestFocus() }
                                                     true
+                                                }
+                                                Key.DirectionUp -> {
+                                                    if (pinnedChannel != null) {
+                                                        runCatching { pinnedReturnFocusRequester.requestFocus() }
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
                                                 }
                                                 Key.DirectionDown -> {
                                                     if (channels.isNotEmpty()) {
@@ -1518,6 +1654,7 @@ private fun CompactChannelsLayout(
     searchQuery: String,
     isSearchEditing: Boolean,
     activeChannelId: Long?,
+    pinnedChannel: ChannelEntity?,
     currentProgramByTvgId: Map<String, EpgProgramEntity>,
     nowMsProvider: () -> Long,
     compactPreviewPane: @Composable () -> Unit,
@@ -1527,6 +1664,8 @@ private fun CompactChannelsLayout(
     onSearchQueryChange: (String) -> Unit,
     onChannelClick: (ChannelEntity) -> Unit,
     onToggleFavorite: (ChannelEntity) -> Unit,
+    onReturnToPinnedChannel: () -> Unit,
+    onClosePinnedMini: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -1622,6 +1761,64 @@ private fun CompactChannelsLayout(
             }
 
             compactPreviewPane()
+
+            if (pinnedChannel != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(SearchRowHeight)
+                        .background(DeepObsidian)
+                        .drawBehind {
+                            val dividerPx = 1.dp.toPx()
+                            drawRect(
+                                color = RowDividerColor,
+                                topLeft = Offset(0f, size.height - dividerPx),
+                                size = Size(size.width, dividerPx)
+                            )
+                        },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TvMenuRow(
+                        onClick = onReturnToPinnedChannel,
+                        isSelectedParent = true,
+                        showBottomDivider = false,
+                        contentPadding = SearchRowPadding,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .testTag("pinned_return_row")
+                    ) { _, contentColor ->
+                        Icon(
+                            imageVector = Icons.Outlined.PictureInPictureAlt,
+                            contentDescription = "Return to pinned channel",
+                            tint = contentColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Return to ${pinnedChannel.name}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = contentColor,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    InlineRowIconSegment(
+                        icon = Icons.Filled.Close,
+                        contentDescription = "Close mini preview",
+                        isActive = true,
+                        isDimmed = false,
+                        onClick = onClosePinnedMini,
+                        modifier = Modifier
+                            .width(48.dp)
+                            .fillMaxHeight()
+                            .testTag("pinned_close_row_button")
+                    )
+                }
+            }
 
             if (isSearchEditing) {
                 InlineSearchEditRow(
