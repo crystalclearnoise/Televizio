@@ -11,7 +11,11 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.map
+import java.util.UUID
 
 private val Context.lumaDataStore: DataStore<Preferences> by preferencesDataStore(name = "luma_tv_prefs")
 
@@ -41,7 +45,8 @@ data class EpgSyncSettings(
     val epgLastEtag: String = "",
     val epgLastModified: String = "",
     val epgLastSyncedUrl: String = "",
-    val epgLastSummary: String = ""
+    val epgLastSummary: String = "",
+    val epgSettingsUpdatedAtMs: Long = 0L
 ) {
     val scopeEnum: EpgChannelScope
         get() = EpgChannelScope.fromValue(epgChannelScope)
@@ -81,12 +86,14 @@ class UserPreferencesRepository(private val context: Context) {
         val AUTO_SYNC_ENABLED = booleanPreferencesKey("auto_sync_enabled")
         val LAST_SYNC_MS = longPreferencesKey("last_sync_ms")
         val LAST_SYNC_ERROR = stringPreferencesKey("last_sync_error")
+        val SYNC_DEVICE_ID = stringPreferencesKey("sync_device_id")
 
         // XMLTV EPG Sync keys
         val EPG_SOURCE_URL = stringPreferencesKey("epg_source_url")
         val EPG_USE_M3U_HEADER_URLS = booleanPreferencesKey("epg_use_m3u_header_urls")
         val EPG_CHANNEL_SCOPE = stringPreferencesKey("epg_channel_scope")
         val EPG_TIME_OFFSET_MINUTES = intPreferencesKey("epg_time_offset_minutes")
+        val EPG_SETTINGS_UPDATED_AT_MS = longPreferencesKey("epg_settings_updated_at_ms")
         val EPG_LAST_SYNC_MS = longPreferencesKey("epg_last_sync_ms")
         val EPG_LAST_CHECK_MS = longPreferencesKey("epg_last_check_ms")
         val EPG_LAST_ETAG = stringPreferencesKey("epg_last_etag")
@@ -94,6 +101,9 @@ class UserPreferencesRepository(private val context: Context) {
         val EPG_LAST_SYNCED_URL = stringPreferencesKey("epg_last_synced_url")
         val EPG_LAST_SUMMARY = stringPreferencesKey("epg_last_summary")
     }
+
+    private val _syncPreferenceChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
+    val syncPreferenceChanges: SharedFlow<Unit> = _syncPreferenceChanges.asSharedFlow()
 
     val preferences: Flow<UserPreferences> = context.lumaDataStore.data.map { prefs ->
         val aspectName = prefs[Keys.ASPECT_RATIO_MODE] ?: AspectRatioMode.FIT.name
@@ -127,8 +137,24 @@ class UserPreferencesRepository(private val context: Context) {
             epgLastEtag = prefs[Keys.EPG_LAST_ETAG] ?: "",
             epgLastModified = prefs[Keys.EPG_LAST_MODIFIED] ?: "",
             epgLastSyncedUrl = prefs[Keys.EPG_LAST_SYNCED_URL] ?: "",
-            epgLastSummary = prefs[Keys.EPG_LAST_SUMMARY] ?: ""
+            epgLastSummary = prefs[Keys.EPG_LAST_SUMMARY] ?: "",
+            epgSettingsUpdatedAtMs = prefs[Keys.EPG_SETTINGS_UPDATED_AT_MS] ?: 0L
         )
+    }
+
+    suspend fun getOrCreateSyncDeviceId(): String {
+        var resolved = ""
+        context.lumaDataStore.edit { prefs ->
+            val existing = prefs[Keys.SYNC_DEVICE_ID]?.trim().orEmpty()
+            if (existing.isNotEmpty()) {
+                resolved = existing
+            } else {
+                val created = UUID.randomUUID().toString()
+                prefs[Keys.SYNC_DEVICE_ID] = created
+                resolved = created
+            }
+        }
+        return resolved
     }
 
     suspend fun setUse24HourClock(enabled: Boolean) {
@@ -137,6 +163,7 @@ class UserPreferencesRepository(private val context: Context) {
             prefs[Keys.USE_24_HOUR_CLOCK] = enabled
             prefs[Keys.USE_24_HOUR_CLOCK_UPDATED_AT_MS] = now
         }
+        _syncPreferenceChanges.tryEmit(Unit)
     }
 
     suspend fun setAspectRatioMode(mode: AspectRatioMode) {
@@ -149,6 +176,7 @@ class UserPreferencesRepository(private val context: Context) {
             prefs[Keys.AUTO_PLAY_LAST] = enabled
             prefs[Keys.AUTO_PLAY_LAST_UPDATED_AT_MS] = now
         }
+        _syncPreferenceChanges.tryEmit(Unit)
     }
 
     suspend fun setDarkTheme(enabled: Boolean) {
@@ -225,33 +253,90 @@ class UserPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun clearSyncStatus() {
+        context.lumaDataStore.edit { prefs ->
+            prefs[Keys.LAST_SYNC_MS] = 0L
+            prefs.remove(Keys.LAST_SYNC_ERROR)
+        }
+    }
+
     suspend fun setEpgSourceUrl(url: String) {
+        val now = System.currentTimeMillis()
         context.lumaDataStore.edit { prefs ->
             prefs[Keys.EPG_SOURCE_URL] = url.trim()
+            prefs[Keys.EPG_SETTINGS_UPDATED_AT_MS] = now
             prefs.clearEpgHttpCacheInPlace()
         }
+        _syncPreferenceChanges.tryEmit(Unit)
     }
 
     suspend fun setEpgUseM3uHeaderUrls(enabled: Boolean) {
+        val now = System.currentTimeMillis()
         context.lumaDataStore.edit { prefs ->
             prefs[Keys.EPG_USE_M3U_HEADER_URLS] = enabled
+            prefs[Keys.EPG_SETTINGS_UPDATED_AT_MS] = now
             prefs.clearEpgHttpCacheInPlace()
         }
+        _syncPreferenceChanges.tryEmit(Unit)
     }
 
     suspend fun setEpgChannelScope(scope: String) {
+        val now = System.currentTimeMillis()
         val normalized = EpgChannelScope.fromValue(scope).value
         context.lumaDataStore.edit { prefs ->
             prefs[Keys.EPG_CHANNEL_SCOPE] = normalized
+            prefs[Keys.EPG_SETTINGS_UPDATED_AT_MS] = now
             prefs.clearEpgHttpCacheInPlace()
         }
+        _syncPreferenceChanges.tryEmit(Unit)
     }
 
     suspend fun setEpgTimeOffsetMinutes(offsetMinutes: Int) {
+        val now = System.currentTimeMillis()
         val safeOffset = if (offsetMinutes in EpgSyncSettings.SUPPORTED_TIME_OFFSETS_MINUTES) offsetMinutes else 0
         context.lumaDataStore.edit { prefs ->
             prefs[Keys.EPG_TIME_OFFSET_MINUTES] = safeOffset
+            prefs[Keys.EPG_SETTINGS_UPDATED_AT_MS] = now
             prefs.clearEpgHttpCacheInPlace()
+        }
+        _syncPreferenceChanges.tryEmit(Unit)
+    }
+
+    suspend fun applySyncedEpgSettings(
+        sourceUrl: String,
+        useM3uHeaderUrls: Boolean,
+        channelScope: String,
+        timeOffsetMinutes: Int,
+        updatedAtMs: Long
+    ) {
+        val cleanUrl = sourceUrl.trim()
+        val normalizedScope = EpgChannelScope.fromValue(channelScope).value
+        val safeOffset = if (timeOffsetMinutes in EpgSyncSettings.SUPPORTED_TIME_OFFSETS_MINUTES) {
+            timeOffsetMinutes
+        } else {
+            0
+        }
+        context.lumaDataStore.edit { prefs ->
+            val prevUrl = prefs[Keys.EPG_SOURCE_URL] ?: EpgSyncSettings.DEFAULT_EPG_URL
+            val prevUseM3u = prefs[Keys.EPG_USE_M3U_HEADER_URLS] ?: false
+            val prevScope = EpgChannelScope.fromValue(prefs[Keys.EPG_CHANNEL_SCOPE]).value
+            val prevOffsetRaw = prefs[Keys.EPG_TIME_OFFSET_MINUTES] ?: 0
+            val prevOffset = if (prevOffsetRaw in EpgSyncSettings.SUPPORTED_TIME_OFFSETS_MINUTES) prevOffsetRaw else 0
+
+            val changed = prevUrl != cleanUrl ||
+                prevUseM3u != useM3uHeaderUrls ||
+                prevScope != normalizedScope ||
+                prevOffset != safeOffset
+
+            prefs[Keys.EPG_SOURCE_URL] = cleanUrl
+            prefs[Keys.EPG_USE_M3U_HEADER_URLS] = useM3uHeaderUrls
+            prefs[Keys.EPG_CHANNEL_SCOPE] = normalizedScope
+            prefs[Keys.EPG_TIME_OFFSET_MINUTES] = safeOffset
+            prefs[Keys.EPG_SETTINGS_UPDATED_AT_MS] = updatedAtMs
+
+            if (changed) {
+                prefs.clearEpgHttpCacheInPlace()
+            }
         }
     }
 

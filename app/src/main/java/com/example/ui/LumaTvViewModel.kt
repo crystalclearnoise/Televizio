@@ -18,7 +18,13 @@ import com.example.data.preferences.EpgSyncSettings
 import com.example.data.preferences.UserPreferences
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.repository.EpgSyncProgress
+import com.example.data.repository.LocalChangeType
 import com.example.data.repository.TvRepository
+import com.example.data.sync.ChannelSyncKey
+import com.example.data.sync.DeviceAuthSession
+import com.example.data.sync.DevicePollResult
+import com.example.data.sync.DriveAuthManager
+import com.example.data.sync.DriveSyncRepository
 import com.example.player.AudioTrackOption
 import com.example.player.LiveTvPlayerController
 import com.example.player.PlayerPlaybackState
@@ -38,6 +44,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
@@ -63,10 +70,31 @@ data class ProgramSelection(
     val program: EpgProgramEntity
 )
 
+data class DriveSyncUiState(
+    val isConfigured: Boolean = false,
+    val isConnected: Boolean = false,
+    val isSyncing: Boolean = false,
+    val autoSyncEnabled: Boolean = true,
+    val lastSyncMs: Long = 0L,
+    val lastError: String? = null,
+    val lastSummary: String = "",
+    val isStartingPairing: Boolean = false,
+    val pairingSession: DeviceAuthSession? = null,
+    val pairingError: String? = null
+)
+
+private data class DrivePairingUiState(
+    val isStartingPairing: Boolean = false,
+    val pairingSession: DeviceAuthSession? = null,
+    val pairingError: String? = null
+)
+
 class LumaTvViewModel(
     private val tvRepository: TvRepository,
     private val preferencesRepository: UserPreferencesRepository,
     private val aiRepository: AiRecommendationRepository,
+    private val driveAuthManager: DriveAuthManager,
+    private val driveSyncRepository: DriveSyncRepository,
     val playerController: LiveTvPlayerController
 ) : ViewModel() {
 
@@ -104,6 +132,12 @@ class LumaTvViewModel(
     private var previewInfoDebounceJob: Job? = null
     private var previewDebounceJob: Job? = null
     private var epgSyncJob: Job? = null
+    private var drivePairingJob: Job? = null
+    private var drivePushDebounceJob: Job? = null
+    private var driveSyncJob: Job? = null
+    private var lastDriveResumeCheckMs: Long = 0L
+
+    private val _drivePairingState = MutableStateFlow(DrivePairingUiState())
 
     private val _nowMs = MutableStateFlow(System.currentTimeMillis())
     val nowMs: StateFlow<Long> = _nowMs.asStateFlow()
@@ -131,6 +165,33 @@ class LumaTvViewModel(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = UserPreferences()
+    )
+
+    val driveSyncUiState: StateFlow<DriveSyncUiState> = combine(
+        driveAuthManager.isConnected,
+        driveSyncRepository.syncStatus,
+        userPreferences,
+        _drivePairingState
+    ) { isConnected, syncStatus, prefs, pairing ->
+        DriveSyncUiState(
+            isConfigured = driveAuthManager.isConfigured(),
+            isConnected = isConnected,
+            isSyncing = syncStatus.isSyncing,
+            autoSyncEnabled = prefs.autoSyncEnabled,
+            lastSyncMs = prefs.lastSyncMs,
+            lastError = prefs.lastSyncError,
+            lastSummary = syncStatus.lastSummary,
+            isStartingPairing = pairing.isStartingPairing,
+            pairingSession = pairing.pairingSession,
+            pairingError = pairing.pairingError
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = DriveSyncUiState(
+            isConfigured = driveAuthManager.isConfigured(),
+            isConnected = driveAuthManager.isConnected.value
+        )
     )
 
     val epgSyncSettings: StateFlow<EpgSyncSettings> = preferencesRepository.epgSyncSettings.stateIn(
@@ -363,10 +424,43 @@ class LumaTvViewModel(
                 _isImporting.value = false
             }
 
+            // Quietly sync with Google Drive right after initial seeding settles
+            launch {
+                if (driveAuthManager.isConnected.value &&
+                    preferencesRepository.preferences.first().autoSyncEnabled
+                ) {
+                    lastDriveResumeCheckMs = System.currentTimeMillis()
+                    try {
+                        driveSyncRepository.syncNow(manual = false)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        Log.w("LumaTvViewModel", "Startup quiet Drive sync failed", e)
+                    }
+                }
+            }
+
             // Quietly check for newer XMLTV EPG guide ~6s after initial startup settles
             launch {
                 delay(6_000L)
                 checkEpgUpdatesQuietly()
+            }
+        }
+
+        // Debounced background push when local Room or syncable preferences change
+        viewModelScope.launch {
+            tvRepository.localChangeEvents.collect { changeType ->
+                val delayMs = if (changeType == LocalChangeType.WATCH_HISTORY) {
+                    DRIVE_PUSH_HISTORY_DEBOUNCE_MS
+                } else {
+                    DRIVE_PUSH_DEFAULT_DEBOUNCE_MS
+                }
+                scheduleDebouncedDrivePush(delayMs)
+            }
+        }
+        viewModelScope.launch {
+            preferencesRepository.syncPreferenceChanges.collect {
+                scheduleDebouncedDrivePush(DRIVE_PUSH_DEFAULT_DEBOUNCE_MS)
             }
         }
 
@@ -542,8 +636,17 @@ class LumaTvViewModel(
     }
 
     fun toggleReminder(channel: ChannelEntity, program: EpgProgramEntity) {
-        val exists = reminders.value.any { it.programId == program.id }
         viewModelScope.launch {
+            val channelSyncKey = channel.syncKey.ifBlank { tvRepository.getChannelSyncKey(channel.id) }
+            val remKey = ChannelSyncKey.reminderSyncKey(
+                channelSyncKey = channelSyncKey,
+                startTimeMs = program.startTimeMs,
+                programTitle = program.title
+            )
+            val exists = reminders.value.any {
+                (program.id != 0L && it.programId == program.id) ||
+                    (remKey.isNotBlank() && it.reminderSyncKey == remKey)
+            }
             tvRepository.toggleReminder(channel, program, exists)
             val msg = if (exists) "Reminder removed for ${program.title}" else "Reminder set for ${program.title}"
             _snackbarMessages.tryEmit(msg)
@@ -782,6 +885,148 @@ class LumaTvViewModel(
         }
     }
 
+    fun checkDriveSyncOnResumeQuietly() {
+        if (!driveAuthManager.isConnected.value) return
+        val now = System.currentTimeMillis()
+        if (now - lastDriveResumeCheckMs < DRIVE_RESUME_COOLDOWN_MS) return
+        if (driveSyncJob?.isActive == true || driveSyncRepository.syncStatus.value.isSyncing) return
+        driveSyncJob = viewModelScope.launch {
+            if (!driveAuthManager.isConnected.value ||
+                !preferencesRepository.preferences.first().autoSyncEnabled
+            ) {
+                return@launch
+            }
+            lastDriveResumeCheckMs = System.currentTimeMillis()
+            try {
+                driveSyncRepository.syncNow(manual = false)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.w("LumaTvViewModel", "Quiet Drive resume sync failed", e)
+            }
+        }
+    }
+
+    fun syncDriveNow() {
+        if (driveSyncJob?.isActive == true && driveSyncRepository.syncStatus.value.isSyncing) return
+        drivePushDebounceJob?.cancel()
+        driveSyncJob = viewModelScope.launch {
+            lastDriveResumeCheckMs = System.currentTimeMillis()
+            val result = driveSyncRepository.syncNow(manual = true)
+            if (result.summary.isNotBlank()) {
+                _snackbarMessages.tryEmit(result.summary)
+            }
+        }
+    }
+
+    fun setAutoSyncEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setAutoSyncEnabled(enabled)
+            if (!enabled) {
+                drivePushDebounceJob?.cancel()
+            }
+        }
+    }
+
+    fun startDrivePairing() {
+        drivePairingJob?.cancel()
+        _drivePairingState.value = DrivePairingUiState(isStartingPairing = true)
+        drivePairingJob = viewModelScope.launch {
+            try {
+                val session = driveAuthManager.startDeviceAuthorization()
+                _drivePairingState.value = DrivePairingUiState(
+                    isStartingPairing = false,
+                    pairingSession = session,
+                    pairingError = null
+                )
+                when (val pollResult = driveAuthManager.pollForAuthorization(session)) {
+                    DevicePollResult.Success -> {
+                        _drivePairingState.value = DrivePairingUiState()
+                        _snackbarMessages.tryEmit("Connected to Google Drive")
+                        syncDriveNow()
+                    }
+                    DevicePollResult.Denied -> {
+                        _drivePairingState.value = DrivePairingUiState(
+                            pairingError = "Authorization was denied on your device."
+                        )
+                    }
+                    DevicePollResult.Expired -> {
+                        _drivePairingState.value = DrivePairingUiState(
+                            pairingError = "Pairing code expired. Please try again."
+                        )
+                    }
+                    is DevicePollResult.Error -> {
+                        _drivePairingState.value = DrivePairingUiState(
+                            pairingError = pollResult.message
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _drivePairingState.value = DrivePairingUiState(
+                    isStartingPairing = false,
+                    pairingSession = null,
+                    pairingError = e.localizedMessage ?: "Failed to start Google Drive pairing."
+                )
+            }
+        }
+    }
+
+    fun cancelDrivePairing() {
+        drivePairingJob?.cancel()
+        drivePairingJob = null
+        _drivePairingState.value = DrivePairingUiState()
+    }
+
+    fun disconnectDrive() {
+        drivePairingJob?.cancel()
+        drivePairingJob = null
+        drivePushDebounceJob?.cancel()
+        drivePushDebounceJob = null
+        driveSyncJob?.cancel()
+        driveSyncJob = null
+        _drivePairingState.value = DrivePairingUiState()
+        viewModelScope.launch {
+            driveAuthManager.disconnect(revokeRemote = true)
+            preferencesRepository.clearSyncStatus()
+            _snackbarMessages.tryEmit("Disconnected from Google Drive")
+        }
+    }
+
+    fun resetCloudSync() {
+        drivePushDebounceJob?.cancel()
+        viewModelScope.launch {
+            val result = driveSyncRepository.resetCloudSync()
+            if (result.isSuccess) {
+                _snackbarMessages.tryEmit("Cloud sync backup reset")
+            } else {
+                _snackbarMessages.tryEmit(
+                    result.exceptionOrNull()?.localizedMessage ?: "Failed to reset cloud sync"
+                )
+            }
+        }
+    }
+
+    private fun scheduleDebouncedDrivePush(delayMs: Long) {
+        if (!driveAuthManager.isConnected.value) return
+        drivePushDebounceJob?.cancel()
+        drivePushDebounceJob = viewModelScope.launch {
+            delay(delayMs)
+            if (driveAuthManager.isConnected.value &&
+                preferencesRepository.preferences.first().autoSyncEnabled
+            ) {
+                try {
+                    driveSyncRepository.syncNow(manual = false)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.w("LumaTvViewModel", "Debounced Drive push failed", e)
+                }
+            }
+        }
+    }
+
     fun showMessage(message: String) {
         _snackbarMessages.tryEmit(message)
     }
@@ -792,10 +1037,17 @@ class LumaTvViewModel(
         previewInfoDebounceJob?.cancel()
         previewDebounceJob?.cancel()
         epgSyncJob?.cancel()
+        drivePairingJob?.cancel()
+        drivePushDebounceJob?.cancel()
+        driveSyncJob?.cancel()
         playerController.release()
     }
 
     companion object {
+        private const val DRIVE_PUSH_DEFAULT_DEBOUNCE_MS = 4_000L
+        private const val DRIVE_PUSH_HISTORY_DEBOUNCE_MS = 10_000L
+        private const val DRIVE_RESUME_COOLDOWN_MS = 120_000L
+
         fun factory(container: com.example.di.AppContainer): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -804,6 +1056,8 @@ class LumaTvViewModel(
                         tvRepository = container.tvRepository,
                         preferencesRepository = container.preferencesRepository,
                         aiRepository = container.aiRecommendationRepository,
+                        driveAuthManager = container.driveAuthManager,
+                        driveSyncRepository = container.driveSyncRepository,
                         playerController = container.createPlayerController()
                     ) as T
                 }

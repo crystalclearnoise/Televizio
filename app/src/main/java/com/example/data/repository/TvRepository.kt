@@ -22,6 +22,16 @@ import com.example.data.preferences.EpgSyncSettings
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.seed.StarterCatalog
 import com.example.data.sync.ChannelSyncKey
+import com.example.data.sync.MAX_SYNCED_HISTORY_ITEMS
+import com.example.data.sync.SYNC_SCHEMA_VERSION
+import com.example.data.sync.SyncEpgSettingsItem
+import com.example.data.sync.SyncFavoriteItem
+import com.example.data.sync.SyncHistoryItem
+import com.example.data.sync.SyncMerger
+import com.example.data.sync.SyncPayload
+import com.example.data.sync.SyncPlaylistItem
+import com.example.data.sync.SyncPreferencesItem
+import com.example.data.sync.SyncReminderItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -78,6 +88,16 @@ enum class LocalChangeType {
     WATCH_HISTORY,
     REMINDER
 }
+
+data class SyncApplySummary(
+    val playlistsAdded: Int,
+    val playlistsRemoved: Int,
+    val playlistsFailed: Int,
+    val favoritesUpdated: Int,
+    val historyUpdated: Int,
+    val remindersUpdated: Int,
+    val epgSettingsUpdated: Boolean
+)
 
 private sealed class SourceSyncOutcome {
     data object NotModified : SourceSyncOutcome()
@@ -1141,6 +1161,583 @@ class TvRepository(
         val channel = channelDao.getChannelById(channelId) ?: return@withContext ""
         resolveChannelSyncKey(channel)
     }
+
+    suspend fun buildLocalSyncSnapshot(deviceId: String, nowMs: Long): SyncPayload =
+        withContext(Dispatchers.IO) {
+            ensureSyncMetadataInitialized()
+
+            val allPlaylists = playlistDao.getAllPlaylists()
+            val playlistsById = allPlaylists.associateBy { it.id }
+            val syncablePlaylistIds = allPlaylists
+                .filter { ChannelSyncKey.isSyncablePlaylistUrl(it.sourceUrl) }
+                .map { it.id }
+                .toSet()
+
+            val allChannels = channelDao.getAllChannels()
+            val channelsById = allChannels.associateBy { it.id }
+            val syncableChannelsByKey = LinkedHashMap<String, ChannelEntity>()
+            for (ch in allChannels) {
+                if (ch.playlistId in syncablePlaylistIds && ch.syncKey.isNotBlank()) {
+                    syncableChannelsByKey.putIfAbsent(ch.syncKey, ch)
+                }
+            }
+
+            val allReminders = reminderDao.getAllReminders()
+            val allSyncRecords = syncRecordDao.getAll()
+            val syncRecordsByPair = allSyncRecords.associateBy { it.entityType to it.syncKey }
+
+            val userPrefs = preferencesRepository.preferences.first()
+            val epgSettings = preferencesRepository.epgSyncSettings.first()
+
+            // 1. Playlists (syncable URLs + non-bundled deletion tombstones)
+            val playlistItems = LinkedHashMap<String, SyncPlaylistItem>()
+            for (playlist in allPlaylists) {
+                if (!ChannelSyncKey.isSyncablePlaylistUrl(playlist.sourceUrl)) continue
+                val syncKey = ChannelSyncKey.playlistSyncKey(playlist.sourceUrl)
+                if (syncKey.isBlank()) continue
+                val record = syncRecordsByPair[SyncEntityType.PLAYLIST to syncKey]
+                val updatedAt = record?.updatedAtMs?.takeIf { it > 0L }
+                    ?: playlist.lastUpdatedMs.takeIf { it > 0L }
+                    ?: nowMs
+                playlistItems[syncKey] = SyncPlaylistItem(
+                    syncKey = syncKey,
+                    sourceUrl = playlist.sourceUrl,
+                    name = playlist.name,
+                    epgUrl = playlist.epgUrl,
+                    isEnabled = playlist.isEnabled,
+                    isBundled = playlist.isBundled,
+                    updatedAtMs = updatedAt,
+                    deleted = false
+                )
+            }
+            for (record in allSyncRecords) {
+                if (record.entityType != SyncEntityType.PLAYLIST || !record.deleted) continue
+                if (record.syncKey.isBlank() || playlistItems.containsKey(record.syncKey)) continue
+                if (!ChannelSyncKey.isSyncablePlaylistUrl(record.syncKey)) continue
+                if (record.syncKey.equals(StarterCatalog.DEFAULT_PLAYLIST_URL, ignoreCase = true)) continue
+                playlistItems[record.syncKey] = SyncPlaylistItem(
+                    syncKey = record.syncKey,
+                    sourceUrl = record.syncKey,
+                    name = "",
+                    epgUrl = "",
+                    isEnabled = false,
+                    isBundled = false,
+                    updatedAtMs = record.updatedAtMs,
+                    deleted = true
+                )
+            }
+
+            // 2. Favorites (active syncable channels + removal tombstones)
+            val favoriteItems = LinkedHashMap<String, SyncFavoriteItem>()
+            for (ch in allChannels) {
+                if (!ch.isFavorite || ch.syncKey.isBlank() || ch.playlistId !in syncablePlaylistIds) continue
+                val playlistUrl = playlistsById[ch.playlistId]?.sourceUrl.orEmpty()
+                val record = syncRecordsByPair[SyncEntityType.FAVORITE to ch.syncKey]
+                val updatedAt = record?.updatedAtMs?.takeIf { it > 0L } ?: nowMs
+                favoriteItems[ch.syncKey] = SyncFavoriteItem(
+                    syncKey = ch.syncKey,
+                    isFavorite = true,
+                    updatedAtMs = updatedAt,
+                    playlistSourceUrl = playlistUrl,
+                    tvgId = ch.tvgId,
+                    channelName = ch.name
+                )
+            }
+            for (record in allSyncRecords) {
+                if (record.entityType != SyncEntityType.FAVORITE || !record.deleted) continue
+                if (record.syncKey.isBlank() || favoriteItems.containsKey(record.syncKey)) continue
+                val ch = syncableChannelsByKey[record.syncKey]
+                val playlistUrl = ch?.let { playlistsById[it.playlistId]?.sourceUrl }.orEmpty()
+                favoriteItems[record.syncKey] = SyncFavoriteItem(
+                    syncKey = record.syncKey,
+                    isFavorite = false,
+                    updatedAtMs = record.updatedAtMs,
+                    playlistSourceUrl = playlistUrl,
+                    tvgId = ch?.tvgId.orEmpty(),
+                    channelName = ch?.name.orEmpty()
+                )
+            }
+
+            // 3. Watch History (top 50 syncable channels desc + global clear timestamp)
+            val historyClearedAtMs = syncRecordsByPair[SyncEntityType.HISTORY_CLEAR to "global"]?.updatedAtMs ?: 0L
+            val historyByKey = LinkedHashMap<String, SyncHistoryItem>()
+            for (ch in allChannels) {
+                if (ch.lastWatchedMs <= 0L || ch.syncKey.isBlank() || ch.playlistId !in syncablePlaylistIds) continue
+                val existing = historyByKey[ch.syncKey]
+                if (existing == null || ch.lastWatchedMs > existing.lastWatchedMs) {
+                    historyByKey[ch.syncKey] = SyncHistoryItem(
+                        syncKey = ch.syncKey,
+                        lastWatchedMs = ch.lastWatchedMs,
+                        playlistSourceUrl = playlistsById[ch.playlistId]?.sourceUrl.orEmpty(),
+                        tvgId = ch.tvgId,
+                        channelName = ch.name
+                    )
+                }
+            }
+            val watchHistory = historyByKey.values
+                .sortedWith(compareByDescending<SyncHistoryItem> { it.lastWatchedMs }.thenBy { it.syncKey })
+                .take(MAX_SYNCED_HISTORY_ITEMS)
+
+            // 4. Reminders (active reminders with reminderSyncKey + deletion tombstones)
+            val reminderItems = LinkedHashMap<String, SyncReminderItem>()
+            for (rem in allReminders) {
+                if (rem.reminderSyncKey.isBlank()) continue
+                val ch = channelsById[rem.channelId]?.takeIf { it.playlistId in syncablePlaylistIds }
+                    ?: syncableChannelsByKey[rem.channelSyncKey]
+                val playlistUrl = ch?.let { playlistsById[it.playlistId]?.sourceUrl }.orEmpty()
+                val record = syncRecordsByPair[SyncEntityType.REMINDER to rem.reminderSyncKey]
+                val updatedAt = record?.updatedAtMs?.takeIf { it > 0L } ?: nowMs
+                reminderItems[rem.reminderSyncKey] = SyncReminderItem(
+                    reminderSyncKey = rem.reminderSyncKey,
+                    channelSyncKey = rem.channelSyncKey,
+                    channelName = rem.channelName,
+                    programTitle = rem.programTitle,
+                    startTimeMs = rem.startTimeMs,
+                    updatedAtMs = updatedAt,
+                    deleted = false,
+                    playlistSourceUrl = playlistUrl,
+                    tvgId = ch?.tvgId.orEmpty()
+                )
+            }
+            for (record in allSyncRecords) {
+                if (record.entityType != SyncEntityType.REMINDER || !record.deleted) continue
+                if (record.syncKey.isBlank() || reminderItems.containsKey(record.syncKey)) continue
+                reminderItems[record.syncKey] = SyncReminderItem(
+                    reminderSyncKey = record.syncKey,
+                    channelSyncKey = "",
+                    channelName = "",
+                    programTitle = "",
+                    startTimeMs = record.updatedAtMs,
+                    updatedAtMs = record.updatedAtMs,
+                    deleted = true
+                )
+            }
+
+            // 5. Preferences & EPG Settings
+            val lastChFromId = if (userPrefs.lastChannelId > 0L) {
+                channelsById[userPrefs.lastChannelId]?.takeIf { it.playlistId in syncablePlaylistIds }
+            } else {
+                null
+            }
+            val resolvedLastSyncKey = userPrefs.lastChannelSyncKey.ifBlank { lastChFromId?.syncKey.orEmpty() }
+            val lastChannel = syncableChannelsByKey[resolvedLastSyncKey] ?: lastChFromId
+            val lastChannelPlaylistUrl = lastChannel?.let { playlistsById[it.playlistId]?.sourceUrl }.orEmpty()
+
+            val preferencesItem = SyncPreferencesItem(
+                use24HourClock = userPrefs.use24HourClock,
+                use24HourClockUpdatedAtMs = userPrefs.use24HourClockUpdatedAtMs,
+                autoPlayLastChannel = userPrefs.autoPlayLastChannel,
+                autoPlayLastChannelUpdatedAtMs = userPrefs.autoPlayLastChannelUpdatedAtMs,
+                lastChannelSyncKey = resolvedLastSyncKey,
+                lastChannelUpdatedAtMs = userPrefs.lastChannelUpdatedAtMs,
+                lastChannelPlaylistUrl = lastChannelPlaylistUrl,
+                lastChannelTvgId = lastChannel?.tvgId.orEmpty(),
+                lastChannelName = lastChannel?.name.orEmpty()
+            )
+
+            val epgSettingsItem = SyncEpgSettingsItem(
+                epgSourceUrl = epgSettings.epgSourceUrl,
+                epgUseM3uHeaderUrls = epgSettings.epgUseM3uHeaderUrls,
+                epgChannelScope = epgSettings.epgChannelScope,
+                epgTimeOffsetMinutes = epgSettings.epgTimeOffsetMinutes,
+                updatedAtMs = epgSettings.epgSettingsUpdatedAtMs
+            )
+
+            SyncPayload(
+                schemaVersion = SYNC_SCHEMA_VERSION,
+                deviceId = deviceId,
+                updatedAtMs = nowMs,
+                historyClearedAtMs = historyClearedAtMs,
+                playlists = playlistItems.values.toList(),
+                favorites = favoriteItems.values.toList(),
+                watchHistory = watchHistory,
+                reminders = reminderItems.values.toList(),
+                preferences = preferencesItem,
+                epgSettings = epgSettingsItem
+            )
+        }
+
+    /**
+     * Silently applies a merged [SyncPayload] to Room and DataStore without emitting
+     * [_localChangeEvents] or preference-change events (preventing any sync feedback loop).
+     */
+    suspend fun applyMergedSyncPayload(merged: SyncPayload, nowMs: Long): SyncApplySummary =
+        withContext(Dispatchers.IO) {
+            ensureSyncMetadataInitialized()
+
+            var playlistsAdded = 0
+            var playlistsRemoved = 0
+            var playlistsFailed = 0
+            var favoritesUpdated = 0
+            var historyUpdated = 0
+            var remindersUpdated = 0
+            var epgSettingsUpdated = false
+            var epgCacheDirty = false
+
+            // Step A: Playlists first
+            val existingByKey = LinkedHashMap<String, PlaylistEntity>()
+            for (playlist in playlistDao.getAllPlaylists()) {
+                val key = ChannelSyncKey.playlistSyncKey(playlist.sourceUrl)
+                if (key.isNotBlank()) {
+                    existingByKey[key] = playlist
+                }
+            }
+
+            for (item in merged.playlists) {
+                val candidateUrl = item.sourceUrl.trim().ifBlank { item.syncKey.trim() }
+                if (!ChannelSyncKey.isSyncablePlaylistUrl(candidateUrl)) continue
+                val normalizedKey = ChannelSyncKey.playlistSyncKey(candidateUrl)
+                if (normalizedKey.isBlank()) continue
+
+                val existing = existingByKey[normalizedKey]
+                val isBundledTarget = item.isBundled ||
+                    existing?.isBundled == true ||
+                    normalizedKey.equals(StarterCatalog.DEFAULT_PLAYLIST_URL, ignoreCase = true)
+
+                if (item.deleted && !isBundledTarget) {
+                    if (existing != null) {
+                        val existingChannels = channelDao.getChannelsByPlaylist(existing.id)
+                        if (existingChannels.isNotEmpty()) {
+                            existingChannels.map { it.tvgId }.distinct().chunked(200).forEach { chunk ->
+                                epgProgramDao.deleteProgramsForChannels(chunk)
+                            }
+                            epgCacheDirty = true
+                        }
+                        channelDao.deleteChannelsForPlaylist(existing.id)
+                        playlistDao.deletePlaylist(existing.id)
+                        existingByKey.remove(normalizedKey)
+                        playlistsRemoved++
+                    }
+                    syncRecordDao.upsert(
+                        SyncRecordEntity(
+                            entityType = SyncEntityType.PLAYLIST,
+                            syncKey = normalizedKey,
+                            updatedAtMs = item.updatedAtMs,
+                            deleted = true
+                        )
+                    )
+                } else if (existing != null) {
+                    val targetName = if (existing.isBundled || isBundledTarget) {
+                        existing.name
+                    } else {
+                        item.name.trim().ifBlank { existing.name }
+                    }
+                    val targetEpgUrl = item.epgUrl.trim()
+                    if (existing.isEnabled != item.isEnabled ||
+                        existing.epgUrl != targetEpgUrl ||
+                        existing.name != targetName
+                    ) {
+                        val updated = existing.copy(
+                            name = targetName,
+                            epgUrl = targetEpgUrl,
+                            isEnabled = item.isEnabled
+                        )
+                        playlistDao.updatePlaylist(updated)
+                        existingByKey[normalizedKey] = updated
+                    }
+                    syncRecordDao.upsert(
+                        SyncRecordEntity(
+                            entityType = SyncEntityType.PLAYLIST,
+                            syncKey = normalizedKey,
+                            updatedAtMs = item.updatedAtMs,
+                            deleted = false
+                        )
+                    )
+                } else if (!isBundledTarget) {
+                    val resolvedName = item.name.trim().ifBlank {
+                        candidateUrl.substringAfterLast('/').substringBefore('?').ifBlank { "Synced Playlist" }
+                    }
+                    val importResult = runCatching {
+                        val existingCount = channelDao.countChannels()
+                        val tempPlaylist = PlaylistEntity(
+                            name = resolvedName,
+                            sourceUrl = candidateUrl,
+                            epgUrl = item.epgUrl.trim(),
+                            channelCount = 0,
+                            lastUpdatedMs = item.updatedAtMs.takeIf { it > 0L } ?: nowMs,
+                            isEnabled = item.isEnabled,
+                            isBundled = false
+                        )
+                        val newPlaylistId = playlistDao.insertPlaylist(tempPlaylist)
+                        val parsed = try {
+                            downloadAndParseM3u(
+                                url = candidateUrl,
+                                playlistId = newPlaylistId,
+                                startingChannelNumber = existingCount + 1
+                            )
+                        } catch (e: Exception) {
+                            playlistDao.deletePlaylist(newPlaylistId)
+                            throw e
+                        }
+                        if (parsed.channels.isEmpty()) {
+                            playlistDao.deletePlaylist(newPlaylistId)
+                            throw IllegalArgumentException("Synced playlist returned zero playable channels")
+                        }
+                        insertChannelsInBatches(parsed.channels)
+                        val finalPlaylist = tempPlaylist.copy(
+                            id = newPlaylistId,
+                            epgUrl = item.epgUrl.trim().ifBlank { parsed.detectedEpgUrl },
+                            channelCount = parsed.channels.size,
+                            lastUpdatedMs = item.updatedAtMs.takeIf { it > 0L } ?: nowMs
+                        )
+                        playlistDao.updatePlaylist(finalPlaylist)
+                        finalPlaylist
+                    }
+
+                    importResult.onSuccess { imported ->
+                        existingByKey[normalizedKey] = imported
+                        playlistsAdded++
+                        syncRecordDao.upsert(
+                            SyncRecordEntity(
+                                entityType = SyncEntityType.PLAYLIST,
+                                syncKey = normalizedKey,
+                                updatedAtMs = item.updatedAtMs,
+                                deleted = false
+                            )
+                        )
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        Log.w(TAG, "Failed to silently import synced playlist $candidateUrl", err)
+                        playlistsFailed++
+                    }
+                }
+            }
+
+            if (epgCacheDirty) {
+                _epgCacheVersion.value = _epgCacheVersion.value + 1L
+            }
+
+            // Step B: Two-Tier Channel Resolver
+            val refreshedPlaylists = playlistDao.getAllPlaylists()
+            val normalizedUrlByPlaylistId = HashMap<Long, String>(refreshedPlaylists.size)
+            for (playlist in refreshedPlaylists) {
+                val normUrl = ChannelSyncKey.playlistSyncKey(playlist.sourceUrl)
+                if (normUrl.isNotBlank()) {
+                    normalizedUrlByPlaylistId[playlist.id] = normUrl
+                }
+            }
+
+            val allChannels = channelDao.getAllChannels()
+            val channelBySyncKey = HashMap<String, ChannelEntity>(allChannels.size)
+            val byPlaylistTvgName = HashMap<Triple<String, String, String>, MutableList<ChannelEntity>>()
+            val byPlaylistTvg = HashMap<Pair<String, String>, MutableList<ChannelEntity>>()
+
+            for (ch in allChannels) {
+                val normUrl = normalizedUrlByPlaylistId[ch.playlistId] ?: continue
+                if (ch.syncKey.isNotBlank()) {
+                    channelBySyncKey.putIfAbsent(ch.syncKey, ch)
+                }
+                val normTvg = ch.tvgId.trim().lowercase(Locale.ROOT)
+                val normName = ch.name.trim().lowercase(Locale.ROOT)
+                if (normName.isNotBlank()) {
+                    byPlaylistTvgName
+                        .getOrPut(Triple(normUrl, normTvg, normName)) { ArrayList(2) }
+                        .add(ch)
+                }
+                if (normTvg.isNotBlank()) {
+                    byPlaylistTvg
+                        .getOrPut(Pair(normUrl, normTvg)) { ArrayList(2) }
+                        .add(ch)
+                }
+            }
+
+            fun resolveChannel(
+                syncKey: String,
+                playlistSourceUrl: String,
+                tvgId: String,
+                channelName: String
+            ): ChannelEntity? {
+                if (syncKey.isNotBlank()) {
+                    channelBySyncKey[syncKey]?.let { return it }
+                }
+                val normPlaylist = ChannelSyncKey.playlistSyncKey(playlistSourceUrl)
+                if (normPlaylist.isBlank()) return null
+
+                val normTvg = tvgId.trim().lowercase(Locale.ROOT)
+                val normName = channelName.trim().lowercase(Locale.ROOT)
+                if (normName.isNotBlank()) {
+                    val exactNameMatches = byPlaylistTvgName[Triple(normPlaylist, normTvg, normName)]
+                    if (exactNameMatches != null && exactNameMatches.size == 1) {
+                        return exactNameMatches[0]
+                    }
+                }
+                if (normTvg.isNotBlank()) {
+                    val tvgMatches = byPlaylistTvg[Pair(normPlaylist, normTvg)]
+                    if (tvgMatches != null && tvgMatches.size == 1) {
+                        return tvgMatches[0]
+                    }
+                }
+                return null
+            }
+
+            // Step C: Favorites
+            val currentFavoriteStateById = HashMap<Long, Boolean>()
+            for (fav in merged.favorites) {
+                if (fav.syncKey.isBlank()) continue
+                syncRecordDao.upsert(
+                    SyncRecordEntity(
+                        entityType = SyncEntityType.FAVORITE,
+                        syncKey = fav.syncKey,
+                        updatedAtMs = fav.updatedAtMs,
+                        deleted = !fav.isFavorite
+                    )
+                )
+                val resolved = resolveChannel(
+                    syncKey = fav.syncKey,
+                    playlistSourceUrl = fav.playlistSourceUrl,
+                    tvgId = fav.tvgId,
+                    channelName = fav.channelName
+                ) ?: continue
+                val currentFav = currentFavoriteStateById[resolved.id] ?: resolved.isFavorite
+                if (currentFav != fav.isFavorite) {
+                    channelDao.setFavorite(resolved.id, fav.isFavorite)
+                    currentFavoriteStateById[resolved.id] = fav.isFavorite
+                    favoritesUpdated++
+                }
+            }
+
+            // Step D: Watch History
+            val localClearedAt = syncRecordDao.getRecord(SyncEntityType.HISTORY_CLEAR, "global")?.updatedAtMs ?: 0L
+            val currentWatchedById = HashMap<Long, Long>()
+            if (merged.historyClearedAtMs > localClearedAt) {
+                for (ch in allChannels) {
+                    if (ch.syncKey.isNotBlank() &&
+                        ch.playlistId in normalizedUrlByPlaylistId &&
+                        ch.lastWatchedMs in 1L..merged.historyClearedAtMs
+                    ) {
+                        channelDao.updateLastWatched(ch.id, 0L)
+                        currentWatchedById[ch.id] = 0L
+                        historyUpdated++
+                    }
+                }
+                syncRecordDao.upsert(
+                    SyncRecordEntity(
+                        entityType = SyncEntityType.HISTORY_CLEAR,
+                        syncKey = "global",
+                        updatedAtMs = merged.historyClearedAtMs,
+                        deleted = false
+                    )
+                )
+            }
+            for (hist in merged.watchHistory) {
+                if (hist.lastWatchedMs <= 0L) continue
+                val resolved = resolveChannel(
+                    syncKey = hist.syncKey,
+                    playlistSourceUrl = hist.playlistSourceUrl,
+                    tvgId = hist.tvgId,
+                    channelName = hist.channelName
+                ) ?: continue
+                val currentWatched = currentWatchedById[resolved.id] ?: resolved.lastWatchedMs
+                if (hist.lastWatchedMs > currentWatched) {
+                    channelDao.updateLastWatched(resolved.id, hist.lastWatchedMs)
+                    currentWatchedById[resolved.id] = hist.lastWatchedMs
+                    historyUpdated++
+                }
+            }
+
+            // Step E: Reminders
+            val existingRemindersByKey = LinkedHashMap<String, ReminderEntity>()
+            for (rem in reminderDao.getAllReminders()) {
+                if (rem.reminderSyncKey.isNotBlank()) {
+                    existingRemindersByKey[rem.reminderSyncKey] = rem
+                }
+            }
+            val expiredReminderCutoffMs = nowMs - SyncMerger.EXPIRED_REMINDER_GRACE_MS
+            for (rem in merged.reminders) {
+                if (rem.reminderSyncKey.isBlank()) continue
+                syncRecordDao.upsert(
+                    SyncRecordEntity(
+                        entityType = SyncEntityType.REMINDER,
+                        syncKey = rem.reminderSyncKey,
+                        updatedAtMs = rem.updatedAtMs,
+                        deleted = rem.deleted
+                    )
+                )
+                if (rem.deleted) {
+                    if (existingRemindersByKey.remove(rem.reminderSyncKey) != null) {
+                        reminderDao.deleteBySyncKey(rem.reminderSyncKey)
+                        remindersUpdated++
+                    }
+                } else if (rem.startTimeMs >= expiredReminderCutoffMs &&
+                    !existingRemindersByKey.containsKey(rem.reminderSyncKey)
+                ) {
+                    val resolvedChannel = resolveChannel(
+                        syncKey = rem.channelSyncKey,
+                        playlistSourceUrl = rem.playlistSourceUrl,
+                        tvgId = rem.tvgId,
+                        channelName = rem.channelName
+                    )
+                    val newReminder = ReminderEntity(
+                        programId = 0L,
+                        channelId = resolvedChannel?.id ?: 0L,
+                        channelName = rem.channelName.ifBlank { resolvedChannel?.name.orEmpty() },
+                        programTitle = rem.programTitle,
+                        startTimeMs = rem.startTimeMs,
+                        channelSyncKey = rem.channelSyncKey,
+                        reminderSyncKey = rem.reminderSyncKey
+                    )
+                    reminderDao.insertReminder(newReminder)
+                    existingRemindersByKey[rem.reminderSyncKey] = newReminder
+                    remindersUpdated++
+                }
+            }
+            reminderDao.pruneExpiredReminders(expiredReminderCutoffMs)
+
+            // Step F: Preferences & EPG Settings
+            val localPrefs = preferencesRepository.preferences.first()
+            val mergedPrefs = merged.preferences
+            val applyUse24 = mergedPrefs.use24HourClockUpdatedAtMs > localPrefs.use24HourClockUpdatedAtMs
+            val applyAutoPlay = mergedPrefs.autoPlayLastChannelUpdatedAtMs > localPrefs.autoPlayLastChannelUpdatedAtMs
+            val applyLastChannel = mergedPrefs.lastChannelUpdatedAtMs > localPrefs.lastChannelUpdatedAtMs
+
+            if (applyUse24 || applyAutoPlay || applyLastChannel) {
+                val resolvedLastChannelId = if (applyLastChannel && mergedPrefs.lastChannelSyncKey.isNotBlank()) {
+                    resolveChannel(
+                        syncKey = mergedPrefs.lastChannelSyncKey,
+                        playlistSourceUrl = mergedPrefs.lastChannelPlaylistUrl,
+                        tvgId = mergedPrefs.lastChannelTvgId,
+                        channelName = mergedPrefs.lastChannelName
+                    )?.id
+                } else {
+                    null
+                }
+                preferencesRepository.applySyncedPreferences(
+                    use24HourClock = if (applyUse24) mergedPrefs.use24HourClock else null,
+                    use24HourClockUpdatedAtMs = if (applyUse24) mergedPrefs.use24HourClockUpdatedAtMs else null,
+                    autoPlayLastChannel = if (applyAutoPlay) mergedPrefs.autoPlayLastChannel else null,
+                    autoPlayLastChannelUpdatedAtMs = if (applyAutoPlay) mergedPrefs.autoPlayLastChannelUpdatedAtMs else null,
+                    lastChannelId = resolvedLastChannelId,
+                    lastChannelSyncKey = if (applyLastChannel) mergedPrefs.lastChannelSyncKey else null,
+                    lastChannelUpdatedAtMs = if (applyLastChannel) mergedPrefs.lastChannelUpdatedAtMs else null
+                )
+            }
+
+            val localEpg = preferencesRepository.epgSyncSettings.first()
+            val mergedEpg = merged.epgSettings
+            if (mergedEpg.updatedAtMs > localEpg.epgSettingsUpdatedAtMs) {
+                preferencesRepository.applySyncedEpgSettings(
+                    sourceUrl = mergedEpg.epgSourceUrl,
+                    useM3uHeaderUrls = mergedEpg.epgUseM3uHeaderUrls,
+                    channelScope = mergedEpg.epgChannelScope,
+                    timeOffsetMinutes = mergedEpg.epgTimeOffsetMinutes,
+                    updatedAtMs = mergedEpg.updatedAtMs
+                )
+                epgSettingsUpdated = true
+            }
+
+            // Step G: Prune expired sync tombstones
+            syncRecordDao.pruneDeletedOlderThan(nowMs - SyncMerger.TOMBSTONE_RETENTION_MS)
+
+            SyncApplySummary(
+                playlistsAdded = playlistsAdded,
+                playlistsRemoved = playlistsRemoved,
+                playlistsFailed = playlistsFailed,
+                favoritesUpdated = favoritesUpdated,
+                historyUpdated = historyUpdated,
+                remindersUpdated = remindersUpdated,
+                epgSettingsUpdated = epgSettingsUpdated
+            )
+        }
 
     private suspend fun resolveChannelSyncKey(channel: ChannelEntity): String {
         if (channel.syncKey.isNotBlank()) return channel.syncKey

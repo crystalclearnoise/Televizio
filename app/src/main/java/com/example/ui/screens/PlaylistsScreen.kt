@@ -66,6 +66,8 @@ import com.example.data.preferences.UserPreferences
 import com.example.data.repository.EpgSyncProgress
 import com.example.firebase.getPersistedAppCheckDebugSecret
 import com.example.firebase.saveManualAppCheckDebugSecret
+import com.example.ui.DriveSyncUiState
+import com.example.ui.components.CloudSyncSection
 import com.example.ui.components.TimeFormatters
 import com.example.ui.components.TvFocusButton
 import com.example.ui.components.TvFocusIconButton
@@ -86,6 +88,7 @@ fun PlaylistsScreen(
     isImporting: Boolean,
     epgSyncSettings: EpgSyncSettings,
     epgSyncProgress: EpgSyncProgress,
+    driveSyncUiState: DriveSyncUiState,
     onImportUrl: (name: String, url: String, epgUrl: String) -> Unit,
     onImportPaste: (name: String, rawM3u: String) -> Unit,
     onImportFile: (Uri, String) -> Unit,
@@ -96,6 +99,12 @@ fun PlaylistsScreen(
     onSyncEpgNow: () -> Unit,
     onCancelEpgSync: () -> Unit,
     onClearEpgCache: () -> Unit,
+    onStartDrivePairing: () -> Unit,
+    onCancelDrivePairing: () -> Unit,
+    onSyncDriveNow: () -> Unit,
+    onSetAutoSyncEnabled: (Boolean) -> Unit,
+    onDisconnectDrive: () -> Unit,
+    onResetCloudSync: () -> Unit,
     onRefreshPlaylist: (PlaylistEntity) -> Unit,
     onTogglePlaylistEnabled: (PlaylistEntity) -> Unit,
     onDeletePlaylist: (PlaylistEntity) -> Unit,
@@ -113,6 +122,8 @@ fun PlaylistsScreen(
     var showPasteDialog by rememberSaveable { mutableStateOf(false) }
     var showAppCheckDialog by rememberSaveable { mutableStateOf(false) }
     var isEditingEpgUrl by rememberSaveable { mutableStateOf(false) }
+    var showResetCloudDialog by rememberSaveable { mutableStateOf(false) }
+    var showDisconnectDriveDialog by rememberSaveable { mutableStateOf(false) }
     var persistedDebugToken by remember { mutableStateOf(getPersistedAppCheckDebugSecret(context)) }
 
     val entryFocusRequester = remember { FocusRequester() }
@@ -120,6 +131,8 @@ fun PlaylistsScreen(
     val openFileRequester = remember { FocusRequester() }
     val epgSectionFirstRowRequester = remember { FocusRequester() }
     val epgSectionLastRowRequester = remember { FocusRequester() }
+    val cloudSyncFirstRowRequester = remember { FocusRequester() }
+    val cloudSyncLastRowRequester = remember { FocusRequester() }
     val clockToggleRequester = remember { FocusRequester() }
     val appCheckTokenRequester = remember { FocusRequester() }
     val clearHistoryRequester = remember { FocusRequester() }
@@ -131,7 +144,7 @@ fun PlaylistsScreen(
     val reminderIdsKey = remember(reminders) { reminders.map { it.id } }
     val reminderRequesters = remember(reminderIdsKey) { List(reminders.size) { FocusRequester() } }
 
-    val firstBelowEpgRequester = when {
+    val firstBelowCloudSyncRequester = when {
         playlistToggleRequesters.isNotEmpty() -> playlistToggleRequesters.first()
         reminderRequesters.isNotEmpty() -> reminderRequesters.first()
         else -> clockToggleRequester
@@ -145,13 +158,23 @@ fun PlaylistsScreen(
     val lastAboveClockRequester = when {
         reminderRequesters.isNotEmpty() -> reminderRequesters.last()
         playlistRefreshRequesters.isNotEmpty() -> playlistRefreshRequesters.last()
-        else -> epgSectionLastRowRequester
+        else -> cloudSyncLastRowRequester
     }
 
-    val hasOpenDialog = showUrlDialog || showPasteDialog || showAppCheckDialog || isEditingEpgUrl
+    val isPairingDialogOpen = driveSyncUiState.isStartingPairing || driveSyncUiState.pairingSession != null
+    val hasOpenDialog = showUrlDialog ||
+        showPasteDialog ||
+        showAppCheckDialog ||
+        isEditingEpgUrl ||
+        isPairingDialogOpen ||
+        showResetCloudDialog ||
+        showDisconnectDriveDialog
 
     val stepOutOneLayer: () -> Unit = {
         when {
+            isPairingDialogOpen -> onCancelDrivePairing()
+            showResetCloudDialog -> showResetCloudDialog = false
+            showDisconnectDriveDialog -> showDisconnectDriveDialog = false
             isEditingEpgUrl -> isEditingEpgUrl = false
             showUrlDialog -> showUrlDialog = false
             showPasteDialog -> showPasteDialog = false
@@ -206,7 +229,7 @@ fun PlaylistsScreen(
                     color = PureWhite
                 )
                 Text(
-                    text = "M3U playlists, XMLTV guide sources, reminders, and TV preferences",
+                    text = "M3U playlists, XMLTV guide, Google Drive sync, reminders, and TV preferences",
                     style = MaterialTheme.typography.bodySmall,
                     color = NeutralGray
                 )
@@ -351,8 +374,31 @@ fun PlaylistsScreen(
                 firstRowFocusRequester = epgSectionFirstRowRequester,
                 lastRowFocusRequester = epgSectionLastRowRequester,
                 upFromSectionFocusRequester = entryFocusRequester,
-                downFromSectionFocusRequester = firstBelowEpgRequester,
+                downFromSectionFocusRequester = cloudSyncFirstRowRequester,
                 onRequestRailFocus = onRequestRailFocus
+            )
+        }
+
+        // Cloud Sync (Google Drive) Section
+        item(key = "cloud_sync_section", contentType = "cloud_sync_section") {
+            CloudSyncSection(
+                uiState = driveSyncUiState,
+                onStartPairing = onStartDrivePairing,
+                onCancelPairing = onCancelDrivePairing,
+                onSyncNow = onSyncDriveNow,
+                onSetAutoSyncEnabled = onSetAutoSyncEnabled,
+                onDisconnect = onDisconnectDrive,
+                onResetCloudSync = onResetCloudSync,
+                onShowMessage = onShowMessage,
+                firstRowFocusRequester = cloudSyncFirstRowRequester,
+                lastRowFocusRequester = cloudSyncLastRowRequester,
+                upFromSectionFocusRequester = epgSectionLastRowRequester,
+                downFromSectionFocusRequester = firstBelowCloudSyncRequester,
+                onRequestRailFocus = onRequestRailFocus,
+                isResetDialogOpen = showResetCloudDialog,
+                onSetResetDialogOpen = { showResetCloudDialog = it },
+                isDisconnectDialogOpen = showDisconnectDriveDialog,
+                onSetDisconnectDialogOpen = { showDisconnectDriveDialog = it }
             )
         }
 
@@ -371,7 +417,7 @@ fun PlaylistsScreen(
         ) { idx, playlist ->
             val toggleReq = playlistToggleRequesters[idx]
             val refreshReq = playlistRefreshRequesters[idx]
-            val upFromCard = if (idx == 0) epgSectionLastRowRequester else playlistRefreshRequesters[idx - 1]
+            val upFromCard = if (idx == 0) cloudSyncLastRowRequester else playlistRefreshRequesters[idx - 1]
             val downFromCard = if (idx < playlists.lastIndex) {
                 playlistToggleRequesters[idx + 1]
             } else {
@@ -420,7 +466,7 @@ fun PlaylistsScreen(
                             val upReq = when {
                                 idx > 0 -> reminderRequesters[idx - 1]
                                 playlistRefreshRequesters.isNotEmpty() -> playlistRefreshRequesters.last()
-                                else -> epgSectionLastRowRequester
+                                else -> cloudSyncLastRowRequester
                             }
                             val downReq = if (idx < reminders.lastIndex) {
                                 reminderRequesters[idx + 1]

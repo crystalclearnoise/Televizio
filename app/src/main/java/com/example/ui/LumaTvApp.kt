@@ -140,6 +140,7 @@ fun LumaTvApp(viewModel: LumaTvViewModel) {
             if (event == Lifecycle.Event.ON_RESUME) {
                 if (hasResumedOnce) {
                     viewModel.checkEpgUpdatesQuietly()
+                    viewModel.checkDriveSyncOnResumeQuietly()
                 } else {
                     hasResumedOnce = true
                 }
@@ -714,6 +715,7 @@ private fun SettingsTabHost(
     val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
     val epgSyncSettings by viewModel.epgSyncSettings.collectAsStateWithLifecycle()
     val epgSyncProgress by viewModel.epgSyncProgress.collectAsStateWithLifecycle()
+    val driveSyncUiState by viewModel.driveSyncUiState.collectAsStateWithLifecycle()
 
     PlaylistsScreen(
         playlists = playlists,
@@ -722,6 +724,7 @@ private fun SettingsTabHost(
         isImporting = isImporting,
         epgSyncSettings = epgSyncSettings,
         epgSyncProgress = epgSyncProgress,
+        driveSyncUiState = driveSyncUiState,
         focusEntryTrigger = contentFocusTrigger,
         canReturnToRail = canReturnToRail,
         onRequestRailFocus = onRequestRailFocus,
@@ -737,6 +740,12 @@ private fun SettingsTabHost(
         onSyncEpgNow = viewModel::syncEpgNow,
         onCancelEpgSync = viewModel::cancelEpgSync,
         onClearEpgCache = viewModel::clearEpgCache,
+        onStartDrivePairing = viewModel::startDrivePairing,
+        onCancelDrivePairing = viewModel::cancelDrivePairing,
+        onSyncDriveNow = viewModel::syncDriveNow,
+        onSetAutoSyncEnabled = viewModel::setAutoSyncEnabled,
+        onDisconnectDrive = viewModel::disconnectDrive,
+        onResetCloudSync = viewModel::resetCloudSync,
         onRefreshPlaylist = viewModel::refreshPlaylist,
         onTogglePlaylistEnabled = viewModel::togglePlaylistEnabled,
         onDeletePlaylist = viewModel::deletePlaylist,

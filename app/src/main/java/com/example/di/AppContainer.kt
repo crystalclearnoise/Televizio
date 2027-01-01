@@ -12,6 +12,7 @@ import com.example.data.local.LumaDatabase
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.repository.TvRepository
 import com.example.data.sync.DriveAuthManager
+import com.example.data.sync.DriveSyncRepository
 import com.example.data.sync.DriveTokenStore
 import com.example.data.sync.GoogleDriveApiClient
 import com.example.data.sync.SecureTokenStore
@@ -59,6 +60,13 @@ class AppContainer private constructor(context: Context) {
         okHttpClient = okHttpClient,
         authManager = driveAuthManager,
         tokenStore = driveTokenStore
+    )
+
+    val driveSyncRepository: DriveSyncRepository = DriveSyncRepository(
+        tvRepository = tvRepository,
+        preferencesRepository = preferencesRepository,
+        authManager = driveAuthManager,
+        driveApiClient = googleDriveApiClient
     )
 
     init {
