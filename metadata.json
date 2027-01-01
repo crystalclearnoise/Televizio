@@ -1,0 +1,6 @@
+{
+  "name": "Televízio",
+  "description": "Google TV & Android live IPTV player with M3U playlists, Electronic Program Guide (EPG), and Gemini AI mood-based channel recommendations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

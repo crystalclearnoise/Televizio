@@ -1,0 +1,31 @@
+<resources>
+    <string name="app_name">Televízio</string>
+    <string name="nav_live_tv">Live TV</string>
+    <string name="nav_epg_guide">TV Guide</string>
+    <string name="nav_ai_curator">AI Guide</string>
+    <string name="nav_playlists">Settings</string>
+    <string name="search_channels_hint">Search channels or shows…</string>
+    <string name="live_badge">LIVE</string>
+    <string name="now_playing">Now Playing</string>
+    <string name="up_next">Up Next</string>
+    <string name="watch_now">Watch Live</string>
+    <string name="jump_to_now">Now</string>
+    <string name="set_reminder">Set Reminder</string>
+    <string name="cancel_reminder">Remove Reminder</string>
+    <string name="ask_ai_similar">Ask AI Similar</string>
+    <string name="add_playlist">Add Playlist</string>
+    <string name="import_m3u_url">M3U URL</string>
+    <string name="import_m3u_paste">Paste M3U</string>
+    <string name="import_m3u_file">Open .m3u File</string>
+    <string name="import_xmltv_epg">Update XMLTV EPG</string>
+    <string name="ai_placeholder_notice_title">Sample AI Recommendations Active</string>
+    <string name="ai_placeholder_notice_body">Firebase AI Logic is not enabled, so responses below are clearly labeled sample matches from your live channel lineup. Enable Firebase to connect live Gemini AI.</string>
+    <string name="ai_prompt_hint">Ask what to watch or describe your mood…</string>
+    <string name="player_retry">Retry Stream</string>
+    <string name="player_next_channel">Next Channel</string>
+    <string name="player_channels_drawer">Channels</string>
+    <string name="player_sleep_timer">Sleep Timer</string>
+    <string name="player_aspect_ratio">Aspect</string>
+    <string name="no_channels_title">No channels found</string>
+    <string name="no_channels_subtitle">Try another category, clear your search, or import an M3U playlist.</string>
+</resources>
