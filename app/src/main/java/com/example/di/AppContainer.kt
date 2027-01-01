@@ -5,11 +5,16 @@ import coil.Coil
 import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.example.BuildConfig
 import com.example.data.ai.AiRecommendationRepository
 import com.example.data.ai.FirebaseAiRecommendationRepository
 import com.example.data.local.LumaDatabase
 import com.example.data.preferences.UserPreferencesRepository
 import com.example.data.repository.TvRepository
+import com.example.data.sync.DriveAuthManager
+import com.example.data.sync.DriveTokenStore
+import com.example.data.sync.GoogleDriveApiClient
+import com.example.data.sync.SecureTokenStore
 import com.example.player.LiveTvPlayerController
 import okhttp3.OkHttpClient
 import java.io.File
@@ -40,6 +45,21 @@ class AppContainer private constructor(context: Context) {
     )
 
     val aiRecommendationRepository: AiRecommendationRepository = FirebaseAiRecommendationRepository()
+
+    val driveTokenStore: DriveTokenStore = SecureTokenStore(appContext)
+
+    val driveAuthManager: DriveAuthManager = DriveAuthManager(
+        okHttpClient = okHttpClient,
+        tokenStore = driveTokenStore,
+        clientId = BuildConfig.DRIVE_CLIENT_ID,
+        clientSecret = BuildConfig.DRIVE_CLIENT_SECRET
+    )
+
+    val googleDriveApiClient: GoogleDriveApiClient = GoogleDriveApiClient(
+        okHttpClient = okHttpClient,
+        authManager = driveAuthManager,
+        tokenStore = driveTokenStore
+    )
 
     init {
         // Configure a lean, Google TV-friendly Coil ImageLoader (10% heap cap, hardware + optional RGB_565)
