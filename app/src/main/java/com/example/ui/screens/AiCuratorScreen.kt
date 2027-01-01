@@ -371,9 +371,7 @@ fun AiCuratorScreen(
                                         true
                                     }
                                     Key.DirectionRight -> {
-                                        if (!isLoading) {
-                                            runCatching { askButtonFocusRequester.requestFocus() }
-                                        }
+                                        runCatching { askButtonFocusRequester.requestFocus() }
                                         true
                                     }
                                     Key.DirectionUp -> {
@@ -444,8 +442,8 @@ fun AiCuratorScreen(
                 label = if (isLoading) "Working…" else "Ask",
                 icon = Icons.AutoMirrored.Filled.Send,
                 selected = true,
-                enabled = !isLoading,
-                onClick = sendQuery,
+                enabled = true,
+                onClick = { if (!isLoading) sendQuery() },
                 modifier = Modifier
                     .focusRequester(askButtonFocusRequester)
                     .onPreviewKeyEvent { event ->
@@ -890,14 +888,18 @@ private fun AiTurnBlock(
                     key = { idx, suggestion -> "${turn.id}_fu_${idx}_$suggestion" },
                     contentType = { _, _ -> "follow_up_chip" }
                 ) { fuIdx, suggestion ->
-                    val attachEntry = fuIdx == 0 && turn.recommendations.isEmpty() && firstEntryRequester != null
+                    val entryModifier = if (fuIdx == 0 && turn.recommendations.isEmpty() && firstEntryRequester != null) {
+                        Modifier.focusRequester(firstEntryRequester)
+                    } else {
+                        Modifier
+                    }
                     TvMonochromeChip(
                         label = suggestion,
                         selected = false,
                         onClick = { onFollowUpClick(suggestion) },
                         modifier = Modifier
                             .then(if (fuIdx == 0) Modifier.focusRequester(firstFollowUpRequester) else Modifier)
-                            .then(if (attachEntry) Modifier.focusRequester(firstEntryRequester!!) else Modifier)
+                            .then(entryModifier)
                             .onPreviewKeyEvent { event ->
                                 if (event.type == KeyEventType.KeyDown) {
                                     when (event.key) {

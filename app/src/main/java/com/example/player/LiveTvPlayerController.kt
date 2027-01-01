@@ -1,6 +1,8 @@
 package com.example.player
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -18,8 +20,15 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistTracker
+import androidx.media3.exoplayer.hls.playlist.HlsPlaylistTracker
+import androidx.media3.exoplayer.source.BehindLiveWindowException
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import com.example.data.local.ChannelEntity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -86,6 +95,8 @@ class LiveTvPlayerController(
 ) {
     private val appContext: Context = context.applicationContext
     private val mediaSourceFactory: DefaultMediaSourceFactory
+    private val hlsMediaSourceFactory: HlsMediaSource.Factory
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val _playbackState = MutableStateFlow(PlayerPlaybackState())
     val playbackState: StateFlow<PlayerPlaybackState> = _playbackState.asStateFlow()
@@ -97,11 +108,18 @@ class LiveTvPlayerController(
     val miniExoPlayer: StateFlow<ExoPlayer?> = _miniExoPlayer.asStateFlow()
 
     private var miniStreamUrl: String = ""
+    private var mainLiveRecoveryAttempts: Int = 0
+    private var miniLiveRecoveryAttempts: Int = 0
+    private var pendingMainRecovery: Runnable? = null
+    private var pendingMiniRecovery: Runnable? = null
 
     val exoPlayer: ExoPlayer
 
     private val miniListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_READY) {
+                miniLiveRecoveryAttempts = 0
+            }
             _miniPlayerState.update { current ->
                 current.copy(
                     isBuffering = playbackState == Player.STATE_BUFFERING,
@@ -116,6 +134,32 @@ class LiveTvPlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            if (isRecoverableLiveStreamError(error) &&
+                miniLiveRecoveryAttempts < MAX_MINI_RECOVERY_ATTEMPTS &&
+                miniStreamUrl.isNotBlank() &&
+                _miniExoPlayer.value != null
+            ) {
+                miniLiveRecoveryAttempts++
+                val delayMs = if (isImmediateLiveRecoveryError(error)) 0L else 1_500L * miniLiveRecoveryAttempts
+                val expectedUrl = miniStreamUrl
+                _miniPlayerState.update {
+                    it.copy(isBuffering = true, isPlaying = false, errorMessage = null)
+                }
+                cancelPendingMiniRecovery()
+                val task = Runnable {
+                    val player = _miniExoPlayer.value
+                    if (player != null && miniStreamUrl == expectedUrl) {
+                        player.volume = 0f
+                        player.seekToDefaultPosition()
+                        player.prepare()
+                        player.playWhenReady = true
+                    }
+                }
+                pendingMiniRecovery = task
+                mainHandler.postDelayed(task, delayMs)
+                return
+            }
+
             _miniPlayerState.update {
                 it.copy(
                     isBuffering = false,
@@ -128,6 +172,9 @@ class LiveTvPlayerController(
 
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_READY) {
+                mainLiveRecoveryAttempts = 0
+            }
             _playbackState.update { current ->
                 current.copy(
                     isBuffering = playbackState == Player.STATE_BUFFERING,
@@ -154,6 +201,7 @@ class LiveTvPlayerController(
         }
 
         override fun onRenderedFirstFrame() {
+            mainLiveRecoveryAttempts = 0
             _playbackState.update { it.copy(isFirstFrameRendered = true) }
         }
 
@@ -235,7 +283,31 @@ class LiveTvPlayerController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            val httpError = error.cause as? HttpDataSource.InvalidResponseCodeException
+            val currentUrl = _playbackState.value.streamUrl
+            if (isRecoverableLiveStreamError(error) &&
+                mainLiveRecoveryAttempts < MAX_MAIN_RECOVERY_ATTEMPTS &&
+                currentUrl.isNotBlank()
+            ) {
+                mainLiveRecoveryAttempts++
+                val delayMs = if (isImmediateLiveRecoveryError(error)) 0L else 1_500L * mainLiveRecoveryAttempts
+                _playbackState.update {
+                    it.copy(isBuffering = true, isPlaying = false, errorMessage = null)
+                }
+                cancelPendingMainRecovery()
+                val task = Runnable {
+                    if (_playbackState.value.streamUrl == currentUrl) {
+                        exoPlayer.seekToDefaultPosition()
+                        exoPlayer.prepare()
+                        exoPlayer.playWhenReady = true
+                    }
+                }
+                pendingMainRecovery = task
+                mainHandler.postDelayed(task, delayMs)
+                return
+            }
+
+            val httpError = findCause<HttpDataSource.InvalidResponseCodeException>(error)
+            val isStuckOrReset = isRecoverableLiveStreamError(error)
             val friendly = when {
                 httpError?.responseCode == 404 ->
                     "Stream not found (HTTP 404). This broadcaster link may be offline."
@@ -243,6 +315,8 @@ class LiveTvPlayerController(
                     "Stream access restricted or geo-blocked (HTTP ${httpError.responseCode})."
                 httpError != null ->
                     "Stream unavailable (HTTP ${httpError.responseCode}). Try another channel."
+                isStuckOrReset ->
+                    "Live broadcast stalled or ended. Press Retry or try another channel."
                 error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
                     error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
                     "Stream connection timed out. Check your network or try another channel."
@@ -269,7 +343,20 @@ class LiveTvPlayerController(
                 "Mozilla/5.0 (Linux; Android 13; Google TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
             )
         val dataSourceFactory = DefaultDataSource.Factory(appContext, httpFactory)
+        val loadErrorPolicy = DefaultLoadErrorHandlingPolicy(5)
         mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+            .setLoadErrorHandlingPolicy(loadErrorPolicy)
+        hlsMediaSourceFactory = HlsMediaSource.Factory(dataSourceFactory)
+            .setLoadErrorHandlingPolicy(loadErrorPolicy)
+            .setAllowChunklessPreparation(true)
+            .setPlaylistTrackerFactory { hlsDataSourceFactory, policy, parserFactory ->
+                DefaultHlsPlaylistTracker(
+                    hlsDataSourceFactory,
+                    policy,
+                    parserFactory,
+                    HLS_PLAYLIST_STUCK_COEFFICIENT
+                )
+            }
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(4_000, 12_000, 1_000, 2_000)
@@ -277,7 +364,10 @@ class LiveTvPlayerController(
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
 
-        exoPlayer = ExoPlayer.Builder(appContext)
+        val renderersFactory = DefaultRenderersFactory(appContext)
+            .setEnableDecoderFallback(true)
+
+        exoPlayer = ExoPlayer.Builder(appContext, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
             .build()
@@ -296,6 +386,8 @@ class LiveTvPlayerController(
         }
 
         // Flush previous stream completely before preparing the new channel to prevent frame ghosting
+        cancelPendingMainRecovery()
+        mainLiveRecoveryAttempts = 0
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
 
@@ -327,17 +419,12 @@ class LiveTvPlayerController(
             )
         }
 
-        val builder = MediaItem.Builder().setUri(url)
-        when {
-            url.contains(".m3u8", ignoreCase = true) -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-            url.contains(".mpd", ignoreCase = true) -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
-        }
-        exoPlayer.setMediaItem(builder.build())
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
+        prepareStream(exoPlayer, url)
     }
 
     fun stopPreview() {
+        cancelPendingMainRecovery()
+        mainLiveRecoveryAttempts = 0
         exoPlayer.pause()
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
@@ -399,7 +486,10 @@ class LiveTvPlayerController(
     fun retry() {
         val currentUrl = _playbackState.value.streamUrl
         if (currentUrl.isNotBlank()) {
+            cancelPendingMainRecovery()
+            mainLiveRecoveryAttempts = 0
             _playbackState.update { it.copy(isBuffering = true, errorMessage = null) }
+            exoPlayer.seekToDefaultPosition()
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
         }
@@ -441,7 +531,10 @@ class LiveTvPlayerController(
                 .setPrioritizeTimeOverSizeThresholds(false)
                 .build()
 
-            ExoPlayer.Builder(appContext)
+            val miniRenderersFactory = DefaultRenderersFactory(appContext)
+                .setEnableDecoderFallback(true)
+
+            ExoPlayer.Builder(appContext, miniRenderersFactory)
                 .setMediaSourceFactory(mediaSourceFactory)
                 .setLoadControl(miniLoadControl)
                 .setAudioAttributes(AudioAttributes.DEFAULT, /* handleAudioFocus = */ false)
@@ -452,12 +545,15 @@ class LiveTvPlayerController(
                     trackSelectionParameters = trackSelectionParameters
                         .buildUpon()
                         .setMaxVideoSize(640, 360)
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                         .build()
                     addListener(miniListener)
                 }
         }
 
+        cancelPendingMiniRecovery()
+        miniLiveRecoveryAttempts = 0
         player.volume = 0f
         miniStreamUrl = url
         _miniExoPlayer.value = player
@@ -467,23 +563,19 @@ class LiveTvPlayerController(
             errorMessage = null
         )
 
-        val builder = MediaItem.Builder().setUri(url)
-        when {
-            url.contains(".m3u8", ignoreCase = true) -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-            url.contains(".mpd", ignoreCase = true) -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
-        }
-        player.setMediaItem(builder.build())
-        player.prepare()
-        player.playWhenReady = true
+        prepareStream(player, url)
     }
 
     fun stopMiniPlayer() {
+        cancelPendingMiniRecovery()
+        miniLiveRecoveryAttempts = 0
         val player = _miniExoPlayer.value
         _miniExoPlayer.value = null
         miniStreamUrl = ""
         _miniPlayerState.value = MiniPlayerState()
         if (player != null) {
             player.removeListener(miniListener)
+            player.clearVideoSurface()
             player.stop()
             player.clearMediaItems()
             player.release()
@@ -491,6 +583,7 @@ class LiveTvPlayerController(
     }
 
     fun pause() {
+        cancelPendingMainRecovery()
         exoPlayer.pause()
         stopMiniPlayer()
     }
@@ -502,9 +595,66 @@ class LiveTvPlayerController(
     }
 
     fun release() {
+        cancelPendingMainRecovery()
         stopMiniPlayer()
         exoPlayer.removeListener(listener)
+        exoPlayer.clearVideoSurface()
         exoPlayer.release()
+    }
+
+    private fun prepareStream(player: ExoPlayer, url: String) {
+        val builder = MediaItem.Builder().setUri(url)
+        when {
+            url.contains(".m3u8", ignoreCase = true) -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            url.contains(".mpd", ignoreCase = true) -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
+        }
+        val mediaItem = builder.build()
+        if (url.contains(".m3u8", ignoreCase = true)) {
+            player.setMediaSource(hlsMediaSourceFactory.createMediaSource(mediaItem))
+        } else {
+            player.setMediaItem(mediaItem)
+        }
+        player.prepare()
+        player.playWhenReady = true
+    }
+
+    private fun cancelPendingMainRecovery() {
+        pendingMainRecovery?.let { mainHandler.removeCallbacks(it) }
+        pendingMainRecovery = null
+    }
+
+    private fun cancelPendingMiniRecovery() {
+        pendingMiniRecovery?.let { mainHandler.removeCallbacks(it) }
+        pendingMiniRecovery = null
+    }
+
+    private fun isImmediateLiveRecoveryError(error: PlaybackException): Boolean {
+        return error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW ||
+            findCause<BehindLiveWindowException>(error) != null ||
+            findCause<AudioSink.UnexpectedDiscontinuityException>(error) != null
+    }
+
+    private fun isRecoverableLiveStreamError(error: PlaybackException): Boolean {
+        return isImmediateLiveRecoveryError(error) ||
+            findCause<HlsPlaylistTracker.PlaylistStuckException>(error) != null ||
+            findCause<HlsPlaylistTracker.PlaylistResetException>(error) != null
+    }
+
+    private inline fun <reified T : Throwable> findCause(error: Throwable): T? {
+        var current: Throwable? = error.cause
+        var depth = 0
+        while (current != null && depth < 6) {
+            if (current is T) return current
+            current = current.cause
+            depth++
+        }
+        return null
+    }
+
+    companion object {
+        private const val HLS_PLAYLIST_STUCK_COEFFICIENT = 8.0
+        private const val MAX_MAIN_RECOVERY_ATTEMPTS = 3
+        private const val MAX_MINI_RECOVERY_ATTEMPTS = 2
     }
 
     private fun refreshTechnicalMetadata() {

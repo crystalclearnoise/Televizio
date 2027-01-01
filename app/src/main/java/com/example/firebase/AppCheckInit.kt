@@ -46,26 +46,45 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             }
             Log.d(TAG, "DebugAppCheckProviderFactory installed.")
         } else {
-            val resId = context.resources.getIdentifier(
-                RECAPTCHA_SITE_KEY_RES,
-                "string",
-                context.packageName
-            )
-            if (resId != 0) {
-                val siteKey = context.getString(resId)
-                if (siteKey.isNotBlank()) {
-                    FirebaseAppCheck.getInstance().apply {
-                        installAppCheckProviderFactory(
-                            RecaptchaAppCheckProviderFactory.getInstance(siteKey)
-                        )
-                        setTokenAutoRefreshEnabled(true)
-                    }
-                    Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
-                } else {
-                    Log.e(TAG, "recaptcha_site_key resource string is blank.")
+            val releaseDebugToken = BuildConfig.APPCHECK_RELEASE_DEBUG_TOKEN.trim()
+            if (releaseDebugToken.isNotEmpty()) {
+                val persistenceKey = FirebaseApp.getInstance().persistenceKey
+                val prefs = context.getSharedPreferences(
+                    "$DEBUG_STORE_PREFIX$persistenceKey",
+                    Context.MODE_PRIVATE
+                )
+                // Synchronous commit() is required so the secret is persisted before
+                // DebugAppCheckProviderFactory initializes.
+                prefs.edit()
+                    .putString(DEBUG_SECRET_KEY, releaseDebugToken)
+                    .commit()
+                FirebaseAppCheck.getInstance().apply {
+                    installAppCheckProviderFactory(DebugAppCheckProviderFactory.getInstance())
+                    setTokenAutoRefreshEnabled(true)
                 }
+                Log.d(TAG, "Release App Check debug token fallback installed.")
             } else {
-                Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+                val resId = context.resources.getIdentifier(
+                    RECAPTCHA_SITE_KEY_RES,
+                    "string",
+                    context.packageName
+                )
+                if (resId != 0) {
+                    val siteKey = context.getString(resId)
+                    if (siteKey.isNotBlank()) {
+                        FirebaseAppCheck.getInstance().apply {
+                            installAppCheckProviderFactory(
+                                RecaptchaAppCheckProviderFactory.getInstance(siteKey)
+                            )
+                            setTokenAutoRefreshEnabled(true)
+                        }
+                        Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
+                    } else {
+                        Log.e(TAG, "recaptcha_site_key resource string is blank.")
+                    }
+                } else {
+                    Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+                }
             }
         }
     } catch (e: Exception) {

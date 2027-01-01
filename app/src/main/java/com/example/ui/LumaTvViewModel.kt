@@ -563,6 +563,11 @@ class LumaTvViewModel(
         previewInfoDebounceJob?.cancel()
         previewDebounceJob?.cancel()
         _isLivePreviewActive.value = true
+        if (channel.id == _pinnedChannel.value?.id) {
+            _activeChannelId.value = channel.id
+            playerController.stopPreview()
+            return
+        }
         if (immediate) {
             _activeChannelId.value = channel.id
             playerController.playChannel(channel)
@@ -626,6 +631,7 @@ class LumaTvViewModel(
         previewDebounceJob?.cancel()
         playerController.playMiniChannel(channel)
         _pinnedChannel.value = channel
+        playerController.stopPreview()
         _isFullscreenOsdVisible.value = false
         _isFullscreenPlayer.value = false
         _selectedTab.value = AppTab.LIVE

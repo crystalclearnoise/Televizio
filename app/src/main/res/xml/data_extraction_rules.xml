@@ -5,15 +5,11 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <!-- Exclude Android Keystore AES-GCM encrypted Drive OAuth tokens (device-bound key). -->
+        <exclude domain="sharedpref" path="televizio_drive_auth.xml" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <!-- Exclude Android Keystore AES-GCM encrypted Drive OAuth tokens (device-bound key). -->
+        <exclude domain="sharedpref" path="televizio_drive_auth.xml" />
     </device-transfer>
-    -->
 </data-extraction-rules>

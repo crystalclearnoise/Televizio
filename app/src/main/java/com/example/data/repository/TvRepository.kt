@@ -731,11 +731,11 @@ class TvRepository(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (oom: OutOfMemoryError) {
-                    Log.e(TAG, "EPG sync ran out of memory for $sourceUrl", oom)
+                    Log.e(TAG, "EPG sync ran out of memory for ${redactUrlForLog(sourceUrl)}", oom)
                     sourceErrors += "Feed too large for device memory"
                     break
                 } catch (e: Exception) {
-                    Log.w(TAG, "EPG sync failed for $sourceUrl", e)
+                    Log.w(TAG, "EPG sync failed for ${redactUrlForLog(sourceUrl)}", e)
                     sourceErrors += (e.localizedMessage ?: "Download failed")
                 }
 
@@ -1497,7 +1497,7 @@ class TvRepository(
                         )
                     }.onFailure { err ->
                         if (err is CancellationException) throw err
-                        Log.w(TAG, "Failed to silently import synced playlist $candidateUrl", err)
+                        Log.w(TAG, "Failed to silently import synced playlist ${redactUrlForLog(candidateUrl)}", err)
                         playlistsFailed++
                     }
                 }
@@ -1779,5 +1779,19 @@ class TvRepository(
         channels.chunked(CHANNEL_INSERT_BATCH_SIZE).forEach { batch ->
             channelDao.insertChannels(batch)
         }
+    }
+
+    private fun redactUrlForLog(url: String): String {
+        return runCatching {
+            val parsed = java.net.URI(url.trim())
+            val scheme = parsed.scheme
+            val host = parsed.host
+            if (!scheme.isNullOrBlank() && !host.isNullOrBlank()) {
+                val portPart = if (parsed.port > 0) ":${parsed.port}" else ""
+                "$scheme://$host$portPart"
+            } else {
+                "<redacted-url>"
+            }
+        }.getOrDefault("<redacted-url>")
     }
 }

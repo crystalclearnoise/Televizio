@@ -500,7 +500,7 @@ private fun PinnedMiniPlayerHost(
             .padding(end = endPadding, bottom = bottomPadding)
             .size(width = width, height = height)
             .background(PureBlack, RectangleShape)
-            .border(1.dp, PureWhite.copy(alpha = 0.70f), RectangleShape)
+            .border(0.5.dp, PureWhite.copy(alpha = 0.55f), RectangleShape)
             .focusProperties { canFocus = false }
             .testTag("pinned_mini_player_overlay")
     ) {
@@ -517,7 +517,7 @@ private fun PinnedMiniPlayerHost(
                 .padding(horizontal = 6.dp, vertical = 3.dp)
         ) {
             Text(
-                text = "PINNED • MUTED • ${channel.name}",
+                text = channel.name,
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontSize = 10.sp,
                     lineHeight = 12.sp

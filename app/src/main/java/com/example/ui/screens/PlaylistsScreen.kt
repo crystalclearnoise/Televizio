@@ -124,7 +124,9 @@ fun PlaylistsScreen(
     var isEditingEpgUrl by rememberSaveable { mutableStateOf(false) }
     var showResetCloudDialog by rememberSaveable { mutableStateOf(false) }
     var showDisconnectDriveDialog by rememberSaveable { mutableStateOf(false) }
-    var persistedDebugToken by remember { mutableStateOf(getPersistedAppCheckDebugSecret(context)) }
+    var persistedDebugToken by remember {
+        mutableStateOf(if (BuildConfig.DEBUG) getPersistedAppCheckDebugSecret(context) else null)
+    }
 
     val entryFocusRequester = remember { FocusRequester() }
     val pasteM3uRequester = remember { FocusRequester() }
@@ -648,13 +650,16 @@ fun PlaylistsScreen(
                             style = MaterialTheme.typography.titleSmall,
                             color = PureWhite
                         )
+                        val debugToken = persistedDebugToken
                         Text(
                             text = if (BuildConfig.DEBUG) {
-                                if (!persistedDebugToken.isNullOrBlank()) {
-                                    "Debug token active (${persistedDebugToken!!.take(8)}…)"
+                                if (!debugToken.isNullOrBlank()) {
+                                    "Debug token active (${debugToken.take(8)}…)"
                                 } else {
                                     "Debug mode — no launch token cached yet"
                                 }
+                            } else if (BuildConfig.APPCHECK_RELEASE_DEBUG_TOKEN.isNotBlank()) {
+                                "Release debug token fallback active"
                             } else {
                                 "Release reCAPTCHA Enterprise attestation active"
                             },

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,6 +63,17 @@ fun LiveVideoSurface(
     subtitleLines: List<String> = emptyList(),
     subtitleBottomPadding: Dp = 36.dp
 ) {
+    val playerViewHolder = remember { arrayOfNulls<PlayerView>(1) }
+    DisposableEffect(Unit) {
+        onDispose {
+            playerViewHolder[0]?.let { view ->
+                view.keepScreenOn = false
+                view.player = null
+            }
+            playerViewHolder[0] = null
+        }
+    }
+
     Box(
         modifier = modifier.background(PureBlack)
     ) {
@@ -79,9 +91,10 @@ fun LiveVideoSurface(
                     subtitleView?.visibility = View.GONE
                     this.resizeMode = resizeMode
                     player = exoPlayer
-                }
+                }.also { playerViewHolder[0] = it }
             },
             update = { view ->
+                playerViewHolder[0] = view
                 if (view.player !== exoPlayer) {
                     view.player = exoPlayer
                 }
@@ -102,6 +115,9 @@ fun LiveVideoSurface(
             onRelease = { view ->
                 view.keepScreenOn = false
                 view.player = null
+                if (playerViewHolder[0] === view) {
+                    playerViewHolder[0] = null
+                }
             },
             modifier = Modifier.fillMaxSize()
         )
@@ -159,6 +175,14 @@ fun MiniVideoSurface(
     exoPlayer: ExoPlayer,
     modifier: Modifier = Modifier
 ) {
+    val playerViewHolder = remember { arrayOfNulls<PlayerView>(1) }
+    DisposableEffect(Unit) {
+        onDispose {
+            playerViewHolder[0]?.player = null
+            playerViewHolder[0] = null
+        }
+    }
+
     AndroidView(
         factory = { ctx ->
             val playerView = LayoutInflater.from(ctx)
@@ -172,9 +196,10 @@ fun MiniVideoSurface(
                 subtitleView?.visibility = View.GONE
                 resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                 player = exoPlayer
-            }
+            }.also { playerViewHolder[0] = it }
         },
         update = { view ->
+            playerViewHolder[0] = view
             if (view.player !== exoPlayer) {
                 view.player = exoPlayer
             }
@@ -191,6 +216,9 @@ fun MiniVideoSurface(
         },
         onRelease = { view ->
             view.player = null
+            if (playerViewHolder[0] === view) {
+                playerViewHolder[0] = null
+            }
         },
         modifier = modifier.background(PureBlack)
     )
